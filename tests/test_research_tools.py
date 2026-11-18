@@ -234,7 +234,7 @@ async def test_trial_deep_research_is_a_basic_web_search(recording_search):
 @pytest.mark.asyncio
 async def test_trial_search_refused_when_budget_is_spent(recording_search):
     out = await _trial_tools(_Budget(0))["web_search"].ainvoke("q")
-    assert out == research_tools.TRIAL_SEARCH_EXHAUSTED
+    assert out == research_tools.SEARCH_LIMIT_REACHED
     assert recording_search.instances == []
 
 
@@ -390,7 +390,7 @@ async def test_trial_company_news_skips_fallback_once_budget_is_spent(_quiet_day
 
     out = await news.ainvoke("latest")
 
-    assert out == research_tools.TRIAL_SEARCH_EXHAUSTED
+    assert out == research_tools.SEARCH_LIMIT_REACHED
     assert _QuietDayTavilySearch.calls == ["day"]
     assert len(research_tools._research_cache) == 0
 

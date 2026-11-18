@@ -456,7 +456,7 @@ async def test_trial_metering_still_applies_to_structured_news_calls(tavily):
     assert first == _EXPECTED_NEWS
     assert again == _EXPECTED_NEWS  # rewording is a cache hit, not a second charge
     assert budget.calls == 2  # news (1) + web_search refused (2)
-    assert web == research_tools.TRIAL_SEARCH_EXHAUSTED
+    assert web == research_tools.SEARCH_LIMIT_REACHED
 
 
 # ── Briefing: days arrives as int, numeric string, junk, or not at all ───────

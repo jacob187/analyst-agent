@@ -34,6 +34,7 @@ Usage in a route:
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
@@ -44,7 +45,7 @@ from agents.env_utils import env_int
 from agents.model_registry import (
     ModelDef, get_all_models, get_default_model, get_free_tier_model, get_model,
 )
-from api.db import get_llm_usage
+from api.db import get_llm_usage, increment_llm_usage
 from api.clerk_auth import (
     ClerkVerifierUnavailable, is_auth_disabled, is_clerk_enabled, verify_clerk_token,
 )
@@ -67,6 +68,9 @@ PROVIDER_ENV_VARS: dict[str, str] = {
     "anthropic": "ANTHROPIC_API_KEY",
 }
 
+# `ApiKeys.key_sources` entry for the Tavily key, alongside the LLM providers.
+TAVILY_SOURCE = "tavily"
+
 
 # ── Anonymous free trial ─────────────────────────────────────────────────────
 # A narrow, deliberate carve-out from `_env_keys_allowed`: anonymous visitors
@@ -87,6 +91,46 @@ ANON_FREE_SEARCH_DAILY_CAP = env_int("ANON_FREE_SEARCH_DAILY_CAP", 25, minimum=0
 # ids or UUIDs.
 FREE_TRIAL_GLOBAL_USAGE_KEY = "anon_trial:global"
 FREE_TRIAL_SEARCH_USAGE_KEY = "anon_trial:search"
+
+
+def free_trial_ip_key(ip: str) -> str:
+    """The `user_llm_usage` key counting one IP's trial queries today. Hashed,
+    since usage rows are never pruned."""
+    return f"anon_trial:ip:{hashlib.sha256(ip.encode()).hexdigest()[:16]}"
+
+
+# ── Signed-in web search on the operator's Tavily key ────────────────────────
+# Metered per Tavily call like the trial's searches (see create_research_tools),
+# in the same `user_llm_usage` table. Only callers whose Tavily key resolves
+# from the server env are charged; BYOK Tavily keys never are. 0 lends nothing.
+TAVILY_SIGNED_IN_DAILY_CAP = env_int("TAVILY_SIGNED_IN_DAILY_CAP", 100, minimum=0)
+TAVILY_SIGNED_IN_USER_DAILY_CAP = env_int("TAVILY_SIGNED_IN_USER_DAILY_CAP", 10, minimum=0)
+# `user_llm_usage` keys; `:` never appears in a user id (USER_ID_RE).
+SIGNED_IN_SEARCH_USAGE_KEY = "operator:search"
+
+
+def signed_in_search_key(user_id: str) -> str:
+    """The `user_llm_usage` key counting one user's operator-paid searches today."""
+    return f"search:{user_id}"
+
+
+async def signed_in_search_open(user_id: str) -> bool:
+    """Neither the user's nor everyone's search allowance is spent today."""
+    return (
+        await get_llm_usage(signed_in_search_key(user_id)) < TAVILY_SIGNED_IN_USER_DAILY_CAP
+        and await get_llm_usage(SIGNED_IN_SEARCH_USAGE_KEY) < TAVILY_SIGNED_IN_DAILY_CAP
+    )
+
+
+async def charge_signed_in_search(user_id: str) -> bool:
+    """Count one operator-paid search for user_id; False means refuse it.
+
+    The user's own cap is charged first, so a user past it can't keep
+    draining the shared allowance.
+    """
+    if await increment_llm_usage(signed_in_search_key(user_id)) > TAVILY_SIGNED_IN_USER_DAILY_CAP:
+        return False
+    return await increment_llm_usage(SIGNED_IN_SEARCH_USAGE_KEY) <= TAVILY_SIGNED_IN_DAILY_CAP
 
 
 def free_trial_model_id() -> str | None:
@@ -164,6 +208,12 @@ def _is_clerk_user_id(user_id: str) -> bool:
     return user_id.startswith("user_")
 
 
+def is_self_host_operator() -> bool:
+    """Local / self-host mode: auth disabled or Clerk unconfigured, so the env
+    keys belong to the person running the server, not to a hosted operator."""
+    return is_auth_disabled() or not is_clerk_enabled()
+
+
 def _env_keys_allowed(user_id: str | None) -> bool:
     """Whether the operator's env keys may resolve for this caller.
 
@@ -174,7 +224,7 @@ def _env_keys_allowed(user_id: str | None) -> bool:
     `_resolve_identity` verified); a legacy UUID can't be checked against
     Clerk and stays anonymous.
     """
-    if is_auth_disabled() or not is_clerk_enabled():
+    if is_self_host_operator():
         return True
     return user_id is not None and _is_clerk_user_id(user_id)
 
@@ -188,7 +238,7 @@ def operator_may_lend(model: ModelDef) -> bool:
     unconfigured or DISABLE_AUTH=true) is exempt: the env keys belong to the
     person running the server, so they may use any model with them.
     """
-    if is_auth_disabled() or not is_clerk_enabled():
+    if is_self_host_operator():
         return True
     return model.operator_lendable
 
@@ -275,7 +325,8 @@ class ApiKeys:
     # Per-provider key provenance — "user" if the resolved key came from a
     # request header / WS auth message, "env" if it came from server env.
     # Absent if the provider's key is None. Used by the LLM budget check
-    # to skip BYOK requests (operator only pays for env-keyed traffic).
+    # to skip BYOK requests (operator only pays for env-keyed traffic), and
+    # under TAVILY_SOURCE by chat's search meter.
     key_sources: dict[str, str] = field(default_factory=dict)
 
     def require_user_id(self) -> str:
@@ -395,6 +446,7 @@ def _build_key_sources(
     google_source: str | None,
     openai_source: str | None,
     anthropic_source: str | None,
+    tavily_source: str | None,
 ) -> dict[str, str]:
     sources: dict[str, str] = {}
     if google_source:
@@ -403,6 +455,8 @@ def _build_key_sources(
         sources["openai"] = openai_source
     if anthropic_source:
         sources["anthropic"] = anthropic_source
+    if tavily_source:
+        sources[TAVILY_SOURCE] = tavily_source
     return sources
 
 
@@ -430,7 +484,7 @@ async def get_api_keys(
     google_key, google_source = _resolve_key(x_google_api_key, "GOOGLE_API_KEY", allow_env)
     openai_key, openai_source = _resolve_key(x_openai_api_key, "OPENAI_API_KEY", allow_env)
     anthropic_key, anthropic_source = _resolve_key(x_anthropic_api_key, "ANTHROPIC_API_KEY", allow_env)
-    tavily_key, _ = _resolve_key(x_tavily_api_key, "TAVILY_API_KEY", allow_env)
+    tavily_key, tavily_source = _resolve_key(x_tavily_api_key, "TAVILY_API_KEY", allow_env)
     return ApiKeys(
         google_api_key=google_key,
         openai_api_key=openai_key,
@@ -438,7 +492,7 @@ async def get_api_keys(
         tavily_api_key=tavily_key,
         model_id=x_model_id or os.getenv("DEFAULT_MODEL_ID"),
         user_id=user_id,
-        key_sources=_build_key_sources(google_source, openai_source, anthropic_source),
+        key_sources=_build_key_sources(google_source, openai_source, anthropic_source, tavily_source),
     )
 
 
@@ -460,7 +514,7 @@ def resolve_ws_keys(auth_message: dict, *, user_id: str | None) -> ApiKeys:
     google_key, google_source = _resolve_key(auth_message.get("google_api_key"), "GOOGLE_API_KEY", allow_env)
     openai_key, openai_source = _resolve_key(auth_message.get("openai_api_key"), "OPENAI_API_KEY", allow_env)
     anthropic_key, anthropic_source = _resolve_key(auth_message.get("anthropic_api_key"), "ANTHROPIC_API_KEY", allow_env)
-    tavily_key, _ = _resolve_key(auth_message.get("tavily_api_key"), "TAVILY_API_KEY", allow_env)
+    tavily_key, tavily_source = _resolve_key(auth_message.get("tavily_api_key"), "TAVILY_API_KEY", allow_env)
     return ApiKeys(
         google_api_key=google_key,
         openai_api_key=openai_key,
@@ -468,7 +522,7 @@ def resolve_ws_keys(auth_message: dict, *, user_id: str | None) -> ApiKeys:
         tavily_api_key=tavily_key,
         model_id=model_id or os.getenv("DEFAULT_MODEL_ID"),
         user_id=user_id,
-        key_sources=_build_key_sources(google_source, openai_source, anthropic_source),
+        key_sources=_build_key_sources(google_source, openai_source, anthropic_source, tavily_source),
     )
 
 

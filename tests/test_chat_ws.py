@@ -1034,6 +1034,116 @@ class TestAnonFreeTrial:
         assert captured["search_budget"] is None
 
 
+# ── Signed-in web search on the operator's Tavily key is metered ────────────
+
+
+class TestSignedInSearchMeter:
+    """A signed-in user whose Tavily key resolves from the operator's env is
+    charged per search: TAVILY_SIGNED_IN_USER_DAILY_CAP each, and
+    TAVILY_SIGNED_IN_DAILY_CAP across everyone."""
+
+    @pytest.fixture(autouse=True)
+    def _operator_keys(self, monkeypatch):
+        _set_operator_keys(monkeypatch)
+        monkeypatch.setenv("TAVILY_API_KEY", "operator-tavily")
+
+    @staticmethod
+    def _connect(client, auth):
+        with client.websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(json.dumps(auth))
+            ok = _drain_until(ws, "auth_success")
+            _drain_until(ws, "system")
+        return ok
+
+    _SIGNED_IN_AUTH = {"type": "auth", "clerk_session_token": "good-token"}
+
+    def test_signed_in_on_operator_tavily_gets_a_meter(self, client, temp_db, clerk_on, monkeypatch):
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        ok = self._connect(client, self._SIGNED_IN_AUTH)
+
+        assert "Web research enabled" in ok["message"]
+        assert captured["tavily_api_key"] == "operator-tavily"
+        assert captured["search_budget"] is not None
+
+    def test_meter_enforces_the_per_user_cap(self, client, temp_db, clerk_on, monkeypatch):
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 2)
+        self._connect(client, self._SIGNED_IN_AUTH)
+
+        budget = captured["search_budget"]
+        assert [asyncio.run(budget()) for _ in range(3)] == [True, True, False]
+        # A search refused by the user's own cap doesn't draw on everyone's.
+        assert llm_usage(dependencies.SIGNED_IN_SEARCH_USAGE_KEY) == 2
+
+    def test_meter_enforces_the_overall_cap(self, client, temp_db, clerk_on, monkeypatch):
+        import api.db as db_module
+
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_DAILY_CAP", 2)
+        # Another signed-in user already spent half of today's searches.
+        asyncio.run(db_module.increment_llm_usage(dependencies.SIGNED_IN_SEARCH_USAGE_KEY))
+        self._connect(client, self._SIGNED_IN_AUTH)
+
+        budget = captured["search_budget"]
+        assert [asyncio.run(budget()) for _ in range(2)] == [True, False]
+
+    def test_no_search_lent_once_the_users_allowance_is_spent(
+        self, client, temp_db, clerk_on, monkeypatch
+    ):
+        import api.db as db_module
+
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 1)
+        asyncio.run(db_module.increment_llm_usage(dependencies.signed_in_search_key(clerk_on)))
+        ok = self._connect(client, self._SIGNED_IN_AUTH)
+
+        assert "Web research disabled" in ok["message"]
+        assert captured["tavily_api_key"] is None
+        assert captured["search_budget"] is None
+
+    def test_no_search_lent_once_everyones_allowance_is_spent(
+        self, client, temp_db, clerk_on, monkeypatch
+    ):
+        import api.db as db_module
+
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_DAILY_CAP", 1)
+        asyncio.run(db_module.increment_llm_usage(dependencies.SIGNED_IN_SEARCH_USAGE_KEY))
+        ok = self._connect(client, self._SIGNED_IN_AUTH)
+
+        assert "Web research disabled" in ok["message"]
+        assert captured["tavily_api_key"] is None
+
+    def test_own_tavily_key_is_not_metered(self, client, temp_db, clerk_on, monkeypatch):
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        self._connect(client, {**self._SIGNED_IN_AUTH, "tavily_api_key": "their-tavily"})
+
+        assert captured["tavily_api_key"] == "their-tavily"
+        assert captured["search_budget"] is None
+
+    def test_self_host_operator_is_not_metered(self, client, temp_db, monkeypatch):
+        # Clerk unconfigured: the env Tavily key is the self-hoster's own, so
+        # it is neither metered nor withheld, even with the caps at zero.
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 0)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_DAILY_CAP", 0)
+        ok = self._connect(client, {"type": "auth", "user_id": _SIGNED_IN})
+
+        assert "Web research enabled" in ok["message"]
+        assert captured["tavily_api_key"] == "operator-tavily"
+        assert captured["search_budget"] is None
+
+    def test_auth_disabled_is_not_metered(self, client, temp_db, clerk_on, monkeypatch):
+        # Clerk configured but DISABLE_AUTH=true is still the self-host operator.
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setenv("DISABLE_AUTH", "true")
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 0)
+        self._connect(client, {"type": "auth", "user_id": _SIGNED_IN})
+
+        assert captured["tavily_api_key"] == "operator-tavily"
+        assert captured["search_budget"] is None
+
+
 # ── Operator key only pays for operator_lendable models ─────────────────────
 
 # The free-trial model is operator_lendable by registry validation; the
