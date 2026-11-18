@@ -3,9 +3,11 @@
 Tools used to be single-input ``Tool``s taking one string, so a model that
 emitted a structured call (``{"ticker": "NVDA", "days": 7}``) tripped
 "Too many arguments to single-input tool". These schemas describe the real
-parameters, ignore anything extra, and keep the graph's ``tool.ainvoke("")``
-and bare-string call shapes working (LangChain validates a string against the
-first field and hands it to the tool positionally).
+parameters and ignore anything extra. The plan worker validates each step's
+planned arguments through them before the call, and the planner prompt lists
+their fields. Bare-string calls (``tool.ainvoke("")``) still work: LangChain
+validates a string against the first field and hands it to the tool
+positionally.
 """
 
 from typing import Annotated, Any
@@ -94,6 +96,7 @@ class EightKItemArgs(ToolArgs):
     @field_validator("item")
     @classmethod
     def _blank_means_default(cls, item: str) -> str:
-        # The plan worker calls every tool as ``ainvoke("")``, which LangChain
-        # maps onto ``item``; a blank item names no item, so use the default.
+        # Fallback only: a plan step that names no item, a model that sends a
+        # blank one, or a bare ``ainvoke("")`` (mapped onto ``item``) names no
+        # item, so use the default rather than looking up item ''.
         return item.strip() or DEFAULT_8K_ITEM

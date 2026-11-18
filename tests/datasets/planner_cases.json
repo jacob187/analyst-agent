@@ -28,5 +28,12 @@
     "query": "Deep dive into Apple's balance sheet and financial metrics",
     "expected_tools": ["get_balance_sheet_summary"],
     "optional_tools": ["get_financial_metrics", "get_raw_balance_sheets"]
+  },
+  {
+    "id": "8k_leadership_item",
+    "query": "What did Apple's latest 8-K say about executive departures under Item 5.02, and how has the stock reacted since?",
+    "expected_tools": ["get_8k_item"],
+    "optional_tools": ["analyze_latest_8k", "get_stock_price_history", "get_stock_info", "get_technical_analysis"],
+    "expected_args": {"get_8k_item": {"item": "5.02"}}
   }
 ]

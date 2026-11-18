@@ -3,8 +3,8 @@
 Marker: eval_tools — requires API keys because tools hit SEC/Yahoo APIs.
 
 The worker is what each `Send` from `dispatch_steps` lands on. It receives
-`{"step": AnalysisStep}`, awaits `tools_dict[step.tool].ainvoke("")`, and
-returns `{"step_results": {step.id: StepResult}}` for the reducer to merge.
+`{"step": AnalysisStep, "query": str}`, awaits `tools_dict[step.tool].ainvoke(...)`
+with the step's planned arguments, and returns `{"step_results": {step.id: StepResult}}` for the reducer to merge.
 
 We test it by awaiting the node function directly with a synthetic Send
 payload — this isolates the worker logic from the LangGraph runtime.

@@ -25,7 +25,7 @@ prompts:
   QUERY_PLANNER_SYSTEM_PROMPT:
     description: >
       Decomposes complex financial queries into ordered, executable steps.
-    input_variables: [ticker, tool_capabilities, research_note, query]
+    input_variables: [ticker, tool_capabilities, research_note, tool_arguments, query]
     template: |
       You are a financial analysis planner for {ticker}.
 
@@ -34,6 +34,9 @@ prompts:
       {tool_capabilities}
 
       {research_note}
+
+      TOOL ARGUMENTS (only these tools take arguments; every other tool takes none):
+      {tool_arguments}
 
       USER QUERY: {query}
 
@@ -48,9 +51,13 @@ prompts:
       - If asking about investment decisions, include multiple perspectives (fundamentals, technicals, risks)
       - For "should I invest" queries, always include: risks, financials, technicals, and news (if available)
       - Mark dependencies between steps when one step's interpretation depends on another's results
+      - Give each step the arguments its tool needs, as name/value pairs in `args`, using the names under TOOL ARGUMENTS:
+        - For a `query` argument, write a focused search query for that step's purpose, drawn from the user's question (e.g. "AI chip export restrictions"). Two search steps should search for different things.
+        - For get_8k_item, set `item` to the 8-K item number the question asks about (e.g. "5.02" for executive departures, "1.01" for a material agreement).
+        - Leave `args` empty for tools that take no arguments.
 
       Return a structured plan with:
       - query_type: simple/moderate/complex
       - requires_planning: true if more than 1 step needed
-      - steps: ordered list of actions with tool assignments
+      - steps: ordered list of actions with tool assignments and their `args`
       - synthesis_approach: how to combine results into a coherent answer

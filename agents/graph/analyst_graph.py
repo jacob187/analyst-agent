@@ -23,6 +23,7 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import create_react_agent
 from langgraph.types import Send
+from pydantic import BaseModel
 
 from agents.llm_utils import extract_text, parse_llm_response
 from agents.prompts import (
@@ -381,12 +382,33 @@ def _build_step_result(
     )
 
 
+def _step_tool_input(tool: Any, step: AnalysisStep, user_query: str) -> Union[Dict[str, Any], str]:
+    """The input the worker passes to a planned step's tool.
+
+    The step's planned `args` are validated through the tool's args schema,
+    which maps aliases (`topic` -> `query`) and drops unknown names. Fallback
+    rule: a tool with a `query` argument that the plan left blank searches the
+    user's question instead of nothing. Other blank arguments take the
+    schema's default (e.g. `get_8k_item` -> Item 2.02). A tool without a
+    Pydantic args schema (a single-input `Tool`) gets the empty string.
+    """
+    schema = getattr(tool, "args_schema", None)
+    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+        return ""
+    args = schema.model_validate(step.args_dict()).model_dump()
+    if "query" in args and not str(args["query"]).strip():
+        args["query"] = user_query
+    return args
+
+
 def create_worker_node(tools_dict: Dict[str, Any]):
     """Create the per-step worker node fanned out via Send.
 
-    The worker receives a Send payload `{"step": AnalysisStep}` and runs the
-    tool referenced by that step. It returns `{"step_results": {step_id: ...}}`,
-    which `merge_step_results` unions into the parent state.
+    The worker receives a Send payload `{"step": AnalysisStep, "query": str}`
+    (the user's question) and runs the tool referenced by that step with the
+    step's planned arguments (see `_step_tool_input`). It returns
+    `{"step_results": {step_id: ...}}`, which `merge_step_results` unions into
+    the parent state.
 
     Async dispatch: the worker is `async def` and calls `tool.ainvoke(...)`.
     Every tool is a `StructuredTool`. The SEC, research and briefing tools
@@ -406,8 +428,10 @@ def create_worker_node(tools_dict: Dict[str, Any]):
             msg = f"Tool '{step.tool}' not found"
             result = _build_step_result(step.tool, f"[ERROR: {msg}]", error=msg)
         else:
+            tool = tools_dict[step.tool]
             try:
-                raw = str(await tools_dict[step.tool].ainvoke(""))
+                tool_input = _step_tool_input(tool, step, payload.get("query", ""))
+                raw = str(await tool.ainvoke(tool_input))
                 result = _build_step_result(step.tool, raw)
             except Exception as e:
                 msg = str(e)
@@ -427,11 +451,15 @@ def dispatch_steps(state: AnalysisState) -> Union[List[Send], List[str]]:
 
     If the plan is missing or empty, route directly to the synthesizer so the
     graph terminates cleanly instead of waiting for workers that never fire.
+
+    Each Send also carries the user's question, the worker's fallback search
+    query for a step whose plan left `query` blank.
     """
     plan = state.get("plan")
     if not plan or not plan.steps:
         return ["synthesizer"]
-    return [Send("worker", {"step": step}) for step in plan.steps]
+    query = _get_latest_query(state.get("messages") or [])
+    return [Send("worker", {"step": step, "query": query}) for step in plan.steps]
 
 
 # Structured fields the reconciler compares across step_results sharing a
@@ -661,7 +689,7 @@ def create_planning_workflow(
     tools_dict = _build_tools_dict(tools)
     has_research = tavily_api_key is not None
 
-    planner = create_planner(llm, ticker, has_research)
+    planner = create_planner(llm, ticker, has_research, tools=tools)
 
     # Create ReAct agent for simple queries
     system_prompt = SEC_AGENT_SYSTEM_PROMPT.format(ticker=ticker)

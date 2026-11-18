@@ -8,6 +8,7 @@ a tool name. We validate that:
 1. Required tools appear in the plan
 2. No hallucinated tool names (all must be in VALID_TOOLS)
 3. Step dependencies reference valid step IDs
+4. Steps carry the arguments a case expects (``expected_args``)
 """
 
 import pytest
@@ -77,3 +78,21 @@ class TestQueryPlanner:
                         f"Case '{case['id']}': step {step.id} depends on "
                         f"step {dep_id} which is not earlier in the plan"
                     )
+
+    def test_expected_args_present(self, planner, planner_cases):
+        """A step for a tool named in ``expected_args`` must plan those arguments.
+
+        Guards issue #59: steps used to run with no arguments, so e.g. an
+        Item 5.02 question still fetched Item 2.02.
+        """
+        for case in [c for c in planner_cases if c.get("expected_args")]:
+            plan = planner.create_plan(case["query"])
+            for tool_name, expected in case["expected_args"].items():
+                planned = [s.args_dict() for s in plan.steps if s.tool == tool_name]
+                assert any(
+                    all(args.get(k, "").strip() == v for k, v in expected.items())
+                    for args in planned
+                ), (
+                    f"Case '{case['id']}': no {tool_name} step with args {expected}. "
+                    f"Planned: {planned}"
+                )
