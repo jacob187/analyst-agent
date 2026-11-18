@@ -266,11 +266,11 @@ def llm():
 
 
 @pytest.fixture(scope="session")
-def planner(llm):
-    """QueryPlanner bound to AAPL (no research tools)."""
+def planner(llm, tools):
+    """QueryPlanner bound to AAPL (no research tools), told the tools' arguments."""
     from agents.planner import QueryPlanner
 
-    return QueryPlanner(llm, ticker=DEFAULT_TICKER, has_research_tools=False)
+    return QueryPlanner(llm, ticker=DEFAULT_TICKER, has_research_tools=False, tools=tools)
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +334,7 @@ def router_cases():
 
 @pytest.fixture(scope="session")
 def planner_cases():
-    """Load planner_cases.json — 5 planning test cases."""
+    """Load planner_cases.json — 6 planning test cases."""
     with open(DATASETS_DIR / "planner_cases.json") as f:
         return json.load(f)
 
