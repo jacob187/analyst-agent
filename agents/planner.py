@@ -1,9 +1,10 @@
 """Query planner for decomposing complex financial analysis queries into executable steps."""
 
 import os
-from typing import List, Literal
-from pydantic import BaseModel, Field
+from typing import Dict, List, Literal, Optional, Sequence
+from pydantic import BaseModel, ConfigDict, Field
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.tools import BaseTool
 
 from agents.llm_factory import structured_llm
 
@@ -18,6 +19,23 @@ from agents.prompts import (
 # WS chat path bypasses the REST rate limiter — it counts messages, not LLM
 # calls). Env-overridable for power users.
 MAX_PLAN_STEPS = int(os.getenv("MAX_PLAN_STEPS", "15"))
+MAX_STEP_ARGS = 10
+
+
+class ToolArgument(BaseModel):
+    """One named argument for a step's tool.
+
+    Arguments are a list of name/value pairs rather than an open ``dict``:
+    Claude's json_schema mode closes every object (``additionalProperties:
+    false``), so an open dict could only ever come back empty, and OpenAI's
+    strict mode rejects open objects outright. Values are text; each tool's
+    args schema coerces them (e.g. ``days``).
+    """
+
+    model_config = ConfigDict(coerce_numbers_to_str=True)
+
+    name: str = Field(description="Argument name, as listed under TOOL ARGUMENTS", max_length=100)
+    value: str = Field(description="Argument value", max_length=1000)
 
 
 class AnalysisStep(BaseModel):
@@ -32,6 +50,15 @@ class AnalysisStep(BaseModel):
         description="IDs of steps this depends on",
         max_length=20,
     )
+    args: List[ToolArgument] = Field(
+        default_factory=list,
+        description="Arguments for the tool; empty for tools that take none",
+        max_length=MAX_STEP_ARGS,
+    )
+
+    def args_dict(self) -> Dict[str, str]:
+        """The step's arguments as a dict; a repeated name keeps its last value."""
+        return {arg.name.strip(): arg.value for arg in self.args}
 
 
 class QueryClassification(BaseModel):
@@ -71,13 +98,43 @@ class QueryPlan(BaseModel):
     )
 
 
+NO_TOOL_ARGUMENTS = "None of the available tools take arguments; leave every step's args empty."
+
+
+def describe_tool_arguments(tools: Sequence[BaseTool]) -> str:
+    """List each tool's arguments for the planner prompt, read from its args schema.
+
+    One line per argument: ``- tool: arg — description Default: value.`` Tools
+    without arguments (or without a Pydantic args schema) are left out.
+    """
+    lines = []
+    for tool in tools:
+        schema = getattr(tool, "args_schema", None)
+        if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+            continue
+        for name, field in schema.model_fields.items():
+            line = f"- {tool.name}: {name} — {field.description or ''}".rstrip()
+            default = field.get_default(call_default_factory=True)
+            if default not in (None, ""):
+                line += f" Default: {default}."
+            lines.append(line)
+    return "\n".join(lines) or NO_TOOL_ARGUMENTS
+
+
 class QueryPlanner:
     """Plans and decomposes complex financial analysis queries."""
 
-    def __init__(self, llm: BaseChatModel, ticker: str, has_research_tools: bool = False):
+    def __init__(
+        self,
+        llm: BaseChatModel,
+        ticker: str,
+        has_research_tools: bool = False,
+        tools: Optional[Sequence[BaseTool]] = None,
+    ):
         self.llm = llm
         self.ticker = ticker
         self.has_research_tools = has_research_tools
+        self.tool_arguments = describe_tool_arguments(tools or [])
         self.plan_llm = structured_llm(llm, QueryPlan)
         self.classify_llm = structured_llm(llm, QueryClassification)
 
@@ -120,6 +177,7 @@ class QueryPlanner:
             ticker=self.ticker,
             tool_capabilities=TOOL_CAPABILITIES,
             research_note=research_note,
+            tool_arguments=self.tool_arguments,
             query=query,
         )
 
@@ -144,7 +202,10 @@ class QueryPlanner:
 
 
 def create_planner(
-    llm: BaseChatModel, ticker: str, has_research_tools: bool = False
+    llm: BaseChatModel,
+    ticker: str,
+    has_research_tools: bool = False,
+    tools: Optional[Sequence[BaseTool]] = None,
 ) -> QueryPlanner:
     """Factory function to create a QueryPlanner instance."""
-    return QueryPlanner(llm, ticker, has_research_tools)
+    return QueryPlanner(llm, ticker, has_research_tools, tools)

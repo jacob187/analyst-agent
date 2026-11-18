@@ -4,7 +4,7 @@ Bug: a stronger model called ``get_company_news`` with structured arguments
 (``{"ticker": "NVDA", "days": 7}``) and LangChain raised
 ``ToolException: Too many arguments to single-input tool``. Every tool was a
 single-input ``Tool`` taking one string. Tools are now ``StructuredTool``s with
-explicit args schemas that ignore unknown arguments, while the graph's
+explicit args schemas that ignore unknown arguments, while the
 ``tool.ainvoke("")`` / single-string call shape keeps working.
 """
 
@@ -327,7 +327,7 @@ async def test_tools_are_not_single_input(family, name):
     assert isinstance(tool, StructuredTool)
 
 
-async def test_graph_worker_runs_every_tool_with_its_empty_string_call(boundaries):
+async def test_graph_worker_runs_every_tool_with_no_planned_arguments(boundaries):
     tools = {t.name: t for family in FAMILIES for t in _build(family)}
     worker = create_worker_node(tools)
     for step_id, name in enumerate(tools, start=1):
@@ -530,8 +530,8 @@ def edgar(monkeypatch):
         ({}, "2.02"),
         ("1.01", "1.01"),
         ({"query": "5.02"}, "5.02"),
-        # The plan worker's `ainvoke("")`, and blank items a model may send,
-        # mean "no item chosen": the default, not a lookup of item ''.
+        # A bare `ainvoke("")`, and blank items a model may send, mean
+        # "no item chosen": the default, not a lookup of item ''.
         ("", "2.02"),
         ("   ", "2.02"),
         ({"item": ""}, "2.02"),

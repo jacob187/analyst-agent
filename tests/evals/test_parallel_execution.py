@@ -37,12 +37,12 @@ from agents.planner import QueryPlan, AnalysisStep
 def _as_tool(name: str, func) -> Tool:
     """Wrap a callable as a langchain tool object.
 
-    The worker awaits ``tools_dict[name].ainvoke("")`` (rather than calling the
-    func directly) so the run's callbacks and tracing reach any LLM calls
+    The worker awaits ``tools_dict[name].ainvoke(...)`` (rather than calling
+    the func directly) so the run's callbacks and tracing reach any LLM calls
     inside, so tests must expose tool objects, not raw lambdas. A single-input
-    ``Tool`` is enough for the worker's empty-string call; production tools are
-    ``StructuredTool``s, whose argument handling tests/test_tool_arg_schemas.py
-    covers.
+    ``Tool`` has no args schema, so the worker calls it with the empty string;
+    production tools are ``StructuredTool``s, whose planned arguments
+    tests/test_planner_tool_args.py and tests/test_tool_arg_schemas.py cover.
     """
     return Tool.from_function(name=name, description=name, func=func)
 
