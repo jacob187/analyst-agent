@@ -1,6 +1,7 @@
 """Tests for GET /models and GET /env-keys endpoints."""
 
 import asyncio
+import sqlite3
 
 import pytest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 import api.db as db_module
 from agents.model_registry import get_all_models, get_free_tier_model
 from api.main import app
-from api import dependencies
+from api import dependencies, llm_concurrency
 from api.routes import models as models_route
 from tests.conftest import clear_operator_keys, set_operator_key
 
@@ -178,3 +179,130 @@ class TestEnvKeysOperatorModels:
         body = client.get("/env-keys", headers={"X-Google-Api-Key": "mine"}).json()
         assert body["google"] is False
         assert not set(_provider_model_ids("google_genai")) & set(body["operator_models"])
+
+
+_NO_TRIAL = {"trial_queries_remaining": None, "trial_queries_limit": None}
+_NO_UNITS = {
+    "units_used": None, "units_limit": None, "units_remaining": None,
+    "approx_questions_remaining": None,
+}
+_VISITOR_IP = "203.0.113.7"
+_FROM_VISITOR = {"X-Forwarded-For": _VISITOR_IP}
+
+
+@pytest.fixture
+def budget(monkeypatch):
+    """A 20-unit per-user budget inside a 100-unit pool the user may fully spend."""
+    monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 20)
+    monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 100)
+    monkeypatch.setattr(llm_concurrency, "LLM_USER_GLOBAL_SHARE", 1.0)
+
+
+def _spend(user_id: str, units: int, overall: int | None = None) -> None:
+    asyncio.run(db_module.increment_llm_usage_many({
+        user_id: units,
+        llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY: units if overall is None else overall,
+    }))
+
+
+class TestUsage:
+    @pytest.mark.eval_unit
+    def test_signed_in_reports_budget_units(self, clerk_on, budget):
+        _spend(clerk_on, 7)
+        body = client.get("/usage", headers=SIGNED_IN).json()
+        assert body == {
+            "signed_in": True,
+            "units_used": 7, "units_limit": 20, "units_remaining": 13,
+            "global_exhausted": False,
+            "approx_questions_remaining": 13 // models_route.UNITS_PER_QUESTION,
+            **_NO_TRIAL,
+        }
+
+    @pytest.mark.eval_unit
+    def test_signed_in_limit_is_the_users_share_of_the_pool(self, clerk_on, budget, monkeypatch):
+        monkeypatch.setattr(llm_concurrency, "LLM_USER_GLOBAL_SHARE", 0.1)
+        body = client.get("/usage", headers=SIGNED_IN).json()
+        assert body["units_limit"] == 10
+        assert body["units_remaining"] == 10
+
+    @pytest.mark.eval_unit
+    def test_signed_in_remaining_never_goes_negative(self, clerk_on, budget):
+        # Concurrent calls may overshoot the budget by the calls in flight.
+        _spend(clerk_on, 23)
+        body = client.get("/usage", headers=SIGNED_IN).json()
+        assert (body["units_used"], body["units_remaining"]) == (23, 0)
+        assert body["approx_questions_remaining"] == 0
+
+    @pytest.mark.eval_unit
+    def test_signed_in_sees_the_pool_exhausted_by_others(self, clerk_on, budget):
+        _spend("user_someoneelse", 20, overall=100)
+        body = client.get("/usage", headers=SIGNED_IN).json()
+        assert body["global_exhausted"] is True
+        assert body["units_remaining"] == 20
+
+    @pytest.mark.eval_unit
+    def test_self_host_operator_id_is_signed_in(self, budget):
+        # Clerk unconfigured: the configured operator id is trusted as-is.
+        operator = "user_selfhost"
+        _spend(operator, 5)
+        body = client.get("/usage", headers={"X-User-Id": operator}).json()
+        assert body["signed_in"] is True
+        assert (body["units_used"], body["units_remaining"]) == (5, 15)
+        assert body["trial_queries_remaining"] is None
+
+    @pytest.mark.eval_unit
+    def test_anonymous_reports_this_ips_trial_queries(self, clerk_on, monkeypatch):
+        set_operator_key(monkeypatch, get_free_tier_model())
+        monkeypatch.setattr(dependencies, "ANON_FREE_QUERIES", 3)
+        asyncio.run(db_module.increment_llm_usage(dependencies.free_trial_ip_key(_VISITOR_IP)))
+
+        body = client.get("/usage", headers=_FROM_VISITOR).json()
+        assert body == {
+            "signed_in": False, **_NO_UNITS, "global_exhausted": False,
+            "trial_queries_remaining": 2, "trial_queries_limit": 3,
+        }
+        # Another visitor's IP has its own allowance.
+        other = client.get("/usage", headers={"X-Forwarded-For": "198.51.100.9"}).json()
+        assert other["trial_queries_remaining"] == 3
+
+    @pytest.mark.eval_unit
+    def test_anonymous_trial_remaining_never_goes_negative(self, clerk_on, monkeypatch):
+        # Refused queries still count against the IP, so usage can pass the limit.
+        set_operator_key(monkeypatch, get_free_tier_model())
+        monkeypatch.setattr(dependencies, "ANON_FREE_QUERIES", 1)
+        asyncio.run(db_module.increment_llm_usage(dependencies.free_trial_ip_key(_VISITOR_IP), 3))
+        assert client.get("/usage", headers=_FROM_VISITOR).json()["trial_queries_remaining"] == 0
+
+    @pytest.mark.eval_unit
+    def test_anonymous_sees_the_trials_global_cap_spent(self, clerk_on, monkeypatch):
+        set_operator_key(monkeypatch, get_free_tier_model())
+        monkeypatch.setattr(dependencies, "ANON_FREE_DAILY_CAP", 1)
+        asyncio.run(db_module.increment_llm_usage(dependencies.FREE_TRIAL_GLOBAL_USAGE_KEY))
+        body = client.get("/usage", headers=_FROM_VISITOR).json()
+        assert body["global_exhausted"] is True
+        assert body["trial_queries_remaining"] == dependencies.ANON_FREE_QUERIES
+
+    @pytest.mark.eval_unit
+    def test_anonymous_without_a_trial_reports_no_trial(self, clerk_on, monkeypatch):
+        clear_operator_keys(monkeypatch)
+        body = client.get("/usage", headers=_FROM_VISITOR).json()
+        assert body == {"signed_in": False, **_NO_UNITS, "global_exhausted": False, **_NO_TRIAL}
+
+    @pytest.mark.eval_unit
+    def test_db_failure_returns_nulls_not_500(self, clerk_on, monkeypatch, tmp_path):
+        set_operator_key(monkeypatch, get_free_tier_model())
+        conn = sqlite3.connect(tmp_path / "models.db")
+        conn.execute("DROP TABLE user_llm_usage")
+        conn.commit()
+        conn.close()
+
+        signed_in = client.get("/usage", headers=SIGNED_IN)
+        assert signed_in.status_code == 200
+        assert signed_in.json() == {
+            "signed_in": True, **_NO_UNITS, "global_exhausted": False, **_NO_TRIAL,
+        }
+        anon = client.get("/usage", headers=_FROM_VISITOR)
+        assert anon.status_code == 200
+        assert anon.json() == {
+            "signed_in": False, **_NO_UNITS, "global_exhausted": False, **_NO_TRIAL,
+        }
