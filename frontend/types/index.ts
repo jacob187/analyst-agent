@@ -25,6 +25,19 @@ export interface EnvKeysResponse {
   operator_models?: string[];
 }
 
+/** `GET /usage`: how much of the operator-paid allowance the caller has left. */
+export interface UsageResponse {
+  signed_in: boolean;
+  units_used: number | null;
+  units_limit: number | null;
+  units_remaining: number | null;
+  /** The operator-wide daily pool is spent, for everyone. */
+  global_exhausted: boolean;
+  approx_questions_remaining: number | null;
+  trial_queries_remaining: number | null;
+  trial_queries_limit: number | null;
+}
+
 // ─── API Keys ──────────────────────────────────────────────────────────────────
 
 export interface ApiKeys {

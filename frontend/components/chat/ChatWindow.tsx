@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ChatMessage } from "./ChatMessage";
 import { useWebSocket } from "@/hooks/useWebSocket";
+import { describeUsage, useUsage } from "@/hooks/useUsage";
 import { cn } from "@/lib/utils";
 import type { ApiKeys } from "@/types";
 
@@ -44,9 +45,16 @@ interface ChatWindowProps {
   ticker: string;
   keys: ApiKeys;
   initialSessionId?: string;
+  /** The user's own key pays for the selected model, so the shared allowance doesn't apply. */
+  usingOwnKey?: boolean;
 }
 
-export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) {
+export function ChatWindow({
+  ticker,
+  keys,
+  initialSessionId,
+  usingOwnKey = false,
+}: ChatWindowProps) {
   const [input, setInput] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -59,11 +67,15 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
   }, [input]);
 
   // History loading is handled inside the hook — no callback needed here
-  const { messages, status, sendMessage, freeTrial, authFailed } = useWebSocket({
-    ticker,
-    keys,
-    sessionId: initialSessionId,
-  });
+  const { messages, status, sendMessage, freeTrial, authFailed, completedAnswers } =
+    useWebSocket({
+      ticker,
+      keys,
+      sessionId: initialSessionId,
+    });
+
+  const usage = useUsage(completedAnswers, !usingOwnKey);
+  const usageNotice = usage ? describeUsage(usage) : null;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -189,6 +201,25 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
             <Send className="h-3.5 w-3.5" />
           </Button>
         </div>
+        {usageNotice && (
+          <p
+            className={cn(
+              "mt-1.5 text-center text-[11px] text-muted-foreground",
+              usageNotice.kind === "exhausted" && "text-foreground"
+            )}
+          >
+            {usageNotice.kind === "exhausted" ? (
+              <>
+                Today&apos;s free allowance is used up — add your own key in{" "}
+                <a href="/settings" className="underline hover:text-primary">
+                  Settings
+                </a>
+              </>
+            ) : (
+              usageNotice.text
+            )}
+          </p>
+        )}
         <p className="mt-1.5 text-center text-[10px] text-muted-foreground">
           Enter to send · Shift+Enter for newline
         </p>
