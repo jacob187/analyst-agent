@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from api.validators import TICKER_RE
 from api.dependencies import ApiKeys, get_api_keys
 from api.db import (
-    get_or_create_session, get_session, get_session_by_ticker,
+    get_session, get_session_by_ticker,
     get_tickers, get_sessions_for_ticker,
     get_session_messages, delete_session, claim_orphaned_data,
 )
