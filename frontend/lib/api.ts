@@ -12,6 +12,7 @@ import type {
   QuotesResponse,
   Session,
   TickerSummary,
+  UsageResponse,
   WatchlistResponse,
 } from "@/types";
 
@@ -106,6 +107,8 @@ export const api = {
   models: () => get<ModelsResponse>("/models"),
 
   envKeys: () => get<EnvKeysResponse>("/env-keys"),
+
+  usage: () => get<UsageResponse>("/usage"),
 
   // Chart
   chart: (ticker: string, period = "1y") =>

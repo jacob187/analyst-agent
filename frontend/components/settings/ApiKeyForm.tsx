@@ -85,9 +85,13 @@ export function ApiKeyForm() {
                 <div className="flex items-center justify-between">
                   <Label htmlFor={field}>{PROVIDER_LABELS[provider]}</Label>
                   {hasEnv && (
-                    <Badge variant="secondary" className="text-xs">
+                    <Badge
+                      variant="secondary"
+                      className="text-xs"
+                      title={AUTH_DISABLED ? undefined : "Free daily allowance applies"}
+                    >
                       <CheckCircle2 className="mr-1 h-3 w-3 text-primary" />
-                      Set on server
+                      Set on server{!AUTH_DISABLED && " · limited daily"}
                     </Badge>
                   )}
                 </div>
@@ -130,9 +134,13 @@ export function ApiKeyForm() {
             <div className="flex items-center justify-between">
               <Label htmlFor="tavily_api_key">Tavily API Key</Label>
               {envKeys?.tavily && (
-                <Badge variant="secondary" className="text-xs">
+                <Badge
+                  variant="secondary"
+                  className="text-xs"
+                  title={AUTH_DISABLED ? undefined : "Free daily allowance applies"}
+                >
                   <CheckCircle2 className="mr-1 h-3 w-3 text-primary" />
-                  Set on server
+                  Set on server{!AUTH_DISABLED && " · limited daily"}
                 </Badge>
               )}
             </div>

@@ -153,6 +153,19 @@ export function useApiKeys() {
       ? explicitModel
       : null;
 
+  // The user's own key pays for the model the backend will run, so the
+  // operator's allowance doesn't apply. An explicit model uses its provider's
+  // key; with no choice the backend runs the default model, or any model a key
+  // can run when the default isn't covered by the server's keys.
+  const defaultModel = models.find((m) => m.default) ?? models[0];
+  const hasOwnKeyFor = (m: Model) => !!keys[PROVIDER_KEY_FIELD[m.provider]];
+  const anyOwnKey = Object.values(PROVIDER_KEY_FIELD).some((f) => !!keys[f]);
+  const usingOwnKey = explicitModel
+    ? hasOwnKeyFor(explicitModel)
+    : defaultModel
+      ? hasOwnKeyFor(defaultModel) || (anyOwnKey && !operatorModels.has(defaultModel.id))
+      : anyOwnKey;
+
   function setKeys(updated: ApiKeys) {
     writeKeys(updated);
   }
@@ -184,5 +197,5 @@ export function useApiKeys() {
     return hasRunnableKey || canUseFreeTrial;
   }
 
-  return { keys, setKeys, loaded, envKeys, hasRequiredKeys, ownKeyModel };
+  return { keys, setKeys, loaded, envKeys, hasRequiredKeys, ownKeyModel, usingOwnKey };
 }
