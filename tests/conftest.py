@@ -217,7 +217,8 @@ def _eval_model():
     """The registry model evals run on: `EVAL_MODEL_ID`, else the cheapest
     priced model whose provider has an env key. Skips when there is none."""
     from agents.model_registry import get_all_models, get_model
-    from api.dependencies import PROVIDER_ENV_VARS
+    from api.dependencies import PROVIDER_ENV_VARS, _price_rank
+    from api.llm_concurrency import _blended_price
 
     model_id = os.environ.get("EVAL_MODEL_ID")
     if model_id:
@@ -227,11 +228,11 @@ def _eval_model():
         return model
     runnable = [
         m for m in get_all_models()
-        if m.input_price_per_mtok is not None and os.environ.get(PROVIDER_ENV_VARS[m.provider])
+        if _blended_price(m) is not None and os.environ.get(PROVIDER_ENV_VARS[m.provider])
     ]
     if not runnable:
         pytest.skip("no provider API key set for a priced registry model — skipping LLM-dependent test")
-    return min(runnable, key=lambda m: (m.input_price_per_mtok + m.output_price_per_mtok, m.id))
+    return min(runnable, key=lambda m: (_price_rank(m), m.id))
 
 
 @pytest.fixture(scope="session")
