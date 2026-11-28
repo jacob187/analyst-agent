@@ -325,10 +325,11 @@ async def chat(websocket: WebSocket, ticker: str):
                 search_budget=search_budget,
             )
 
-            tools_count = "16 tools" if tavily_api_key else "11 tools"
+            tools_count = getattr(agent, "tool_count", None)
+            with_tools = f" with {tools_count} tools" if tools_count is not None else ""
             await websocket.send_json({
                 "type": "system",
-                "message": f"Planning agent initialized for {ticker} with {tools_count}. Complex queries will be auto-decomposed."
+                "message": f"Planning agent initialized for {ticker}{with_tools}. Complex queries will be auto-decomposed."
             })
 
         except Exception as e:

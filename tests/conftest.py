@@ -191,7 +191,7 @@ def _reset_sec_analysis_caches():
 DATASETS_DIR = Path(__file__).parent / "datasets"
 DEFAULT_TICKER = "AAPL"
 
-# SEC filing tool names (13)
+# SEC filing tool names (15)
 # 8-K analysis is a single dispatcher tool (analyze_latest_8k) that routes
 # internally to earnings or material event analyzers — replaces the older
 # overview / earnings_summary / material_event_summary trio.
@@ -202,6 +202,8 @@ SEC_TOOL_NAMES = {
     "get_mda_summary",
     "get_raw_balance_sheets",
     "get_balance_sheet_summary",
+    "get_income_statement",
+    "get_cash_flow_statement",
     "get_complete_10k_text",
     "get_all_summaries",
     "get_business_overview",

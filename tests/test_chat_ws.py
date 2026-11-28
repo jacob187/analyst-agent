@@ -14,6 +14,7 @@ paths, which run before any agent setup.
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import time
 from unittest.mock import MagicMock
@@ -270,6 +271,50 @@ class TestAnonChatNoPersistence:
 
         assert _row_count(temp_db, "sessions") == 1
 
+
+class TestToolCountMessage:
+    """The "Planning agent initialized" message counts the tools the agent
+    really gets, not a hardcoded number."""
+
+    @staticmethod
+    def _announced(client, auth):
+        with client.websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(json.dumps(auth))
+            msg = _drain_until(ws, "system")["message"]
+        return int(re.search(r"with (\d+) tools", msg).group(1))
+
+    def test_count_is_the_real_number_of_tools(self, client, temp_db, monkeypatch):
+        from agents.tools.briefing_tools import create_briefing_tools
+        from agents.tools.market_tools import create_market_tools
+        from agents.tools.research_tools import create_research_tools
+        from agents.tools.sec_tools import create_sec_tools
+        from agents.tools.stock_tools import create_stock_tools
+
+        # Only the LLMs are faked: the real agent is built, so the count is
+        # the one the agent itself reports.
+        monkeypatch.setattr(chat, "create_llm_pair", lambda *a, **k: (MagicMock(), MagicMock()))
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        llm = MagicMock()
+        base = (
+            len(create_sec_tools("AAPL", llm))
+            + len(create_stock_tools("AAPL"))
+            + len(create_market_tools())
+            + len(create_briefing_tools("AAPL"))
+        )
+        research = len(create_research_tools("AAPL", "their-tavily"))
+
+        assert self._announced(client, _BYOK_AUTH) == base
+        assert self._announced(client, {**_BYOK_AUTH, "tavily_api_key": "their-tavily"}) == (
+            base + research
+        )
+
+
+    def test_an_agent_that_reports_no_count_gets_no_number(self, client, temp_db, monkeypatch):
+        _patch_agent(monkeypatch)
+        with client.websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(json.dumps(_BYOK_AUTH))
+            msg = _drain_until(ws, "system")["message"]
+        assert msg.startswith("Planning agent initialized for AAPL.")
 
 # ── Token-derived identity ───────────────────────────────────────────────────
 

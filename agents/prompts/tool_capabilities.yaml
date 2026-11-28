@@ -11,6 +11,8 @@ prompts:
       - get_risk_factors_summary: Analyze risks from most recent filing (10-Q preferred, 10-K fallback) — sentiment, key risks, severity
       - get_mda_summary: Management outlook, sentiment, future plans from most recent MD&A (10-Q preferred)
       - get_balance_sheet_summary: Financial health, key metrics, red flags
+      - get_income_statement: Exact XBRL income statement (revenue, gross profit, operating income, net income, EPS) by fiscal period from the latest 10-K and 10-Q — use for any reported revenue, margin or earnings figure
+      - get_cash_flow_statement: Exact XBRL cash flow statement (operating cash flow, capex, investing/financing flows) by fiscal period from the latest 10-K and 10-Q — use for any reported cash flow figure
       - get_all_summaries: Comprehensive overview across risks, MD&A, and financials
       - get_raw_risk_factors: Raw risk factors text (most recent filing)
       - get_raw_management_discussion: Raw MD&A text (most recent filing)

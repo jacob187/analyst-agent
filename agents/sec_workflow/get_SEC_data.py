@@ -701,6 +701,23 @@ class SECDataRetrieval:
         except Exception:
             return None
 
+    def xbrl_extract(
+        self,
+        form: Literal["10-K", "10-Q"],
+        name: str,
+        extract: Callable[[Any, FilingMetadata], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """``extract(financials, metadata)`` over the latest ``form``'s XBRL
+        financials, memoized per accession under ``name`` like the section
+        extracts (kept only when ``found``; a refresh to a newer filing drops
+        it). Raises if the filing is unavailable."""
+        report, metadata = _load_report(self, form)
+        # No report object: XBRL needs no document parse (see _memoized_extract).
+        return _memoized_extract(
+            self, form, None, metadata, ("xbrl", name),
+            lambda: extract(report.financials, metadata),
+        )
+
     # Legacy methods for backward compatibility (updated to be form-aware)
     def extract_risk_factors(self, form: Literal["10-K", "10-Q"] = "10-K") -> str:
         """Extract risk factors from specified filing form."""

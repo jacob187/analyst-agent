@@ -57,6 +57,19 @@ _EXPECTED_DESCRIPTIONS = {
     'get_balance_sheet_summary': (
         'Get balance sheet summary with key metrics and red flags.'
     ),
+    'get_income_statement': (
+        'Get the income statement (revenue, gross profit, operating income, net '
+        'income, EPS) from the latest 10-K and 10-Q, with each line labelled by '
+        'fiscal period. These are the exact XBRL figures: quote them when '
+        'stating revenue, margins, net income, EPS and similar numbers.'
+    ),
+    'get_cash_flow_statement': (
+        'Get the cash flow statement (operating cash flow, capex, investing and '
+        'financing flows) from the latest 10-K and 10-Q, with each line '
+        'labelled by fiscal period. These are the exact XBRL figures: quote '
+        'them when stating operating cash flow, capex, free cash flow inputs '
+        'and similar numbers.'
+    ),
     'get_complete_10k_text': (
         'Get list of available 10-K sections retrieved as raw text.'
     ),

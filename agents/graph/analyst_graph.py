@@ -700,9 +700,13 @@ def create_planning_workflow(
     synthesizer_llm: Optional[BaseChatModel] = None,
     user_id: str | None = None,
     search_budget: Optional[Callable[[], Awaitable[bool]]] = None,
+    tools: Optional[List[Any]] = None,
 ) -> StateGraph:
     """
     Create the unified LangGraph workflow with planning capabilities.
+
+    ``tools`` defaults to ``_create_tools`` for this ticker; callers that need
+    the list too (``create_planning_agent`` counts it) build it and pass it in.
 
     Flow:
     1. Router classifies query complexity
@@ -719,7 +723,8 @@ def create_planning_workflow(
              Falls back to `llm` if not provided.
     """
     # Create tools and planner
-    tools = _create_tools(ticker, llm, tavily_api_key, user_id=user_id, search_budget=search_budget)
+    if tools is None:
+        tools = _create_tools(ticker, llm, tavily_api_key, user_id=user_id, search_budget=search_budget)
     tools_dict = _build_tools_dict(tools)
     has_research = tavily_api_key is not None
 
@@ -791,9 +796,12 @@ class PlanningAgent:
         self,
         workflow: StateGraph,
         ticker: str,
+        tool_count: Optional[int] = None,
     ):
         self.workflow = workflow
         self.ticker = ticker
+        # How many tools the graph was built with (None when unknown).
+        self.tool_count = tool_count
 
     def _build_initial_state(self, messages: List[BaseMessage]) -> AnalysisState:
         """Build the initial state dict. Shared by invoke() and stream()."""
@@ -944,10 +952,12 @@ def create_planning_agent(
     Returns:
         PlanningAgent instance with invoke() and stream() methods
     """
+    tools = _create_tools(ticker, llm, tavily_api_key, user_id=user_id, search_budget=search_budget)
     workflow = create_planning_workflow(
-        llm, ticker, tavily_api_key, synthesizer_llm, user_id=user_id, search_budget=search_budget
+        llm, ticker, tavily_api_key, synthesizer_llm,
+        user_id=user_id, search_budget=search_budget, tools=tools,
     )
-    return PlanningAgent(workflow, ticker)
+    return PlanningAgent(workflow, ticker, tool_count=len(tools))
 
 
 # =============================================================================

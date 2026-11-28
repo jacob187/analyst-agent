@@ -16,6 +16,7 @@ from agents.sec_workflow.analysis_cache import (
     run_analysis,
 )
 from agents.sec_workflow.get_SEC_data import SECDataRetrieval
+from agents.sec_workflow.statement_facts import StatementFact, StatementKind, filing_facts
 from agents.tools.tool_args import DEFAULT_8K_ITEM, EightKItemArgs, NoArgs
 
 
@@ -253,6 +254,56 @@ async def _tool_balance_sheet_summary(ticker: str, llm: BaseChatModel) -> str:
         return f"Failed to analyze balance sheet for {ticker}: {e}"
 
 
+def _format_usd(fact: StatementFact) -> str:
+    """``$416,161,000,000`` (``-$9,200,000,000`` for a negative line); per-share
+    lines (EPS) keep cents."""
+    value = fact.value
+    if "PerShare" in fact.concept:
+        digits = f"{abs(value):,.2f}"
+    elif value == int(value):
+        digits = f"{abs(value):,.0f}"
+    else:
+        digits = f"{abs(value):,.2f}"
+    return f"{'-' if value < 0 else ''}${digits}"
+
+
+def _format_statement(ticker: str, title: str, facts: list[StatementFact]) -> str:
+    """One block per filing (in ``facts`` order: 10-K, then 10-Q): a header
+    naming the form, accession and period labels, then one line per statement
+    line with its value for each period."""
+    filings: dict[tuple[str, str], list[StatementFact]] = {}
+    for fact in facts:
+        filings.setdefault((fact.form, fact.accession), []).append(fact)
+
+    blocks = [
+        f"{title.capitalize()} for {ticker}: exact XBRL figures in USD, signed as each "
+        "filing presents them. Quote these figures with their period."
+    ]
+    for (form, accession), filing in filings.items():
+        periods = {fact.fiscal_period: fact.period_end for fact in filing}
+        header = ", ".join(f"{label} (ended {end})" for label, end in periods.items())
+        lines: dict[str, tuple[str, list[str]]] = {}
+        for fact in filing:
+            _, cells = lines.setdefault(fact.concept, (fact.label, []))
+            cells.append(f"{fact.fiscal_period} {_format_usd(fact)}")
+        body = [f"{label}: {'; '.join(cells)}" for label, cells in lines.values()]
+        blocks.append("\n".join([f"{form} {accession} | {header}", *body]))
+    return "\n\n".join(blocks)
+
+
+async def _tool_statement(ticker: str, kind: StatementKind, title: str) -> str:
+    """Face ``kind`` statement (XBRL) of the latest 10-K and 10-Q."""
+    try:
+        await _fresh_retriever(ticker, "10-K", "10-Q")
+        facts = await asyncio.to_thread(filing_facts, ticker, ("10-K", "10-Q"))
+        facts = [fact for fact in facts if fact.statement == kind]
+        if not facts:
+            return f"No {title} data found in {ticker}'s latest 10-K or 10-Q."
+        return _format_statement(ticker, title, facts)
+    except Exception as e:
+        return f"Failed to retrieve {title} for {ticker}: {e}"
+
+
 async def _tool_business_overview(ticker: str) -> str:
     """Return raw Business Overview text (10-K Item 1)."""
     try:
@@ -485,6 +536,30 @@ def create_sec_tools(ticker: str, llm: BaseChatModel) -> list[StructuredTool]:
             description="Get balance sheet summary with key metrics and red flags.",
             func=None,
             coroutine=lambda: _tool_balance_sheet_summary(ticker, llm),
+            args_schema=NoArgs,
+        ),
+        StructuredTool.from_function(
+            name="get_income_statement",
+            description=(
+                "Get the income statement (revenue, gross profit, operating income, net "
+                "income, EPS) from the latest 10-K and 10-Q, with each line labelled by "
+                "fiscal period. These are the exact XBRL figures: quote them when stating "
+                "revenue, margins, net income, EPS and similar numbers."
+            ),
+            func=None,
+            coroutine=lambda: _tool_statement(ticker, "income", "income statement"),
+            args_schema=NoArgs,
+        ),
+        StructuredTool.from_function(
+            name="get_cash_flow_statement",
+            description=(
+                "Get the cash flow statement (operating cash flow, capex, investing and "
+                "financing flows) from the latest 10-K and 10-Q, with each line labelled "
+                "by fiscal period. These are the exact XBRL figures: quote them when "
+                "stating operating cash flow, capex, free cash flow inputs and similar numbers."
+            ),
+            func=None,
+            coroutine=lambda: _tool_statement(ticker, "cashflow", "cash flow statement"),
             args_schema=NoArgs,
         ),
         StructuredTool.from_function(
