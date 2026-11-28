@@ -22,7 +22,8 @@ export const PROVIDER_KEY_FIELD: Record<Model["provider"], keyof ApiKeys> = {
   anthropic: "anthropic_api_key",
 };
 
-const PROVIDER_ENV_FLAG = {
+/** The `/models/env-keys` flag reporting a server key for each provider. */
+export const PROVIDER_ENV_FLAG = {
   google_genai: "google",
   openai: "openai",
   anthropic: "anthropic",
@@ -51,6 +52,21 @@ export function modelHasKey(
   operatorModels: Set<string>
 ): boolean {
   return !!keys[PROVIDER_KEY_FIELD[model.provider]] || operatorModels.has(model.id);
+}
+
+/**
+ * True when a hosted deploy holds a signed-in user to their own key for
+ * `model`: the server's keys don't pay for it and the user has none. Self-host
+ * (auth disabled) runs everything on the server's keys.
+ */
+export function needsOwnKey(
+  model: Model,
+  keys: ApiKeys,
+  envKeys: EnvKeysResponse | null,
+  operatorModels: Set<string>,
+  isSignedIn: boolean
+): boolean {
+  return isSignedIn && !AUTH_DISABLED && !!envKeys && !modelHasKey(model, keys, operatorModels);
 }
 
 // Module-level store over localStorage, read via useSyncExternalStore. The
@@ -148,8 +164,7 @@ export function useApiKeys() {
   const operatorModels = envKeys ? operatorModelIds(envKeys, models) : new Set<string>();
   const explicitModel = models.find((m) => m.id === keys.model_id);
   const ownKeyModel =
-    !!isSignedIn && !AUTH_DISABLED && envKeys && explicitModel &&
-    !modelHasKey(explicitModel, keys, operatorModels)
+    explicitModel && needsOwnKey(explicitModel, keys, envKeys, operatorModels, !!isSignedIn)
       ? explicitModel
       : null;
 
