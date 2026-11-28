@@ -130,6 +130,42 @@ export interface Metrics {
   beta: number;
 }
 
+/** `technicals` in GET /company/{ticker}/profile. Each block is `{}` when the
+ *  indicator couldn't be computed (e.g. too little price history). */
+export interface Technicals {
+  rsi?: { current?: number; signal?: string };
+  macd?: {
+    macd_line?: number;
+    signal_line?: number;
+    histogram?: number;
+    signal?: string;
+  };
+  adx?: {
+    adx?: number;
+    plus_di?: number;
+    minus_di?: number;
+    trend_strength?: string;
+    signal?: string;
+  };
+  bollinger_bands?: {
+    upper_band?: number;
+    middle_band?: number;
+    lower_band?: number;
+    position?: string;
+    width?: number;
+  };
+  moving_averages?: Record<string, number>;
+  volatility?: Record<string, unknown>;
+}
+
+/** `regime` in GET /company/{ticker}/profile; `{}` when detection failed. */
+export interface MarketRegime {
+  trend?: string;
+  volatility?: string;
+  phase?: string;
+  recommendations?: string[];
+}
+
 export interface CompanyProfileResponse {
   ticker: string;
   company: CompanyInfo;
@@ -142,9 +178,9 @@ export interface CompanyProfileResponse {
     earnings_low?: number;
     revenue_average?: number;
   } | null;
-  technicals: Record<string, unknown>;
+  technicals: Technicals;
   patterns: Pattern[];
-  regime: Record<string, unknown>;
+  regime: MarketRegime;
 }
 
 // ─── Filings ───────────────────────────────────────────────────────────────────

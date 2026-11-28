@@ -103,14 +103,11 @@ export function OverviewTab({ data, loading, error, onRetry }: OverviewTabProps)
   if (!data) return null;
 
   const { company, metrics, technicals, patterns, regime, earnings } = data;
-  const rsi = (technicals?.rsi as { value?: number } | undefined)?.value;
-  const macd = technicals?.macd as
-    | { value?: number; signal?: number; histogram?: number }
-    | undefined;
-  const adx = (technicals?.adx as { value?: number } | undefined)?.value;
-  const bb = technicals?.bollinger_bands as
-    | { position?: string }
-    | undefined;
+  const rsi = technicals?.rsi?.current;
+  const macdHistogram = technicals?.macd?.histogram;
+  const adx = technicals?.adx?.adx;
+  const bbPosition = technicals?.bollinger_bands?.position;
+  const recommendations = regime?.recommendations ?? [];
 
   return (
     <div className="space-y-4">
@@ -199,23 +196,30 @@ export function OverviewTab({ data, loading, error, onRetry }: OverviewTabProps)
             />
             <MetricRow
               label="MACD Histogram"
-              value={macd?.histogram != null ? macd.histogram.toFixed(4) : undefined}
+              value={macdHistogram?.toFixed(4)}
             />
             <MetricRow label="ADX" value={adx?.toFixed(1)} />
-            <MetricRow label="BB Position" value={bb?.position} />
+            <MetricRow label="BB Position" value={bbPosition} />
           </CardContent>
         </Card>
 
         {/* Market Regime */}
-        {regime && Object.keys(regime).length > 0 && (
+        {(regime?.trend || regime?.volatility || regime?.phase) && (
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="font-display text-sm">Market Regime</CardTitle>
             </CardHeader>
             <CardContent>
-              {Object.entries(regime).slice(0, 4).map(([k, v]) => (
-                <MetricRow key={k} label={k} value={String(v)} />
-              ))}
+              <MetricRow label="trend" value={regime.trend} />
+              <MetricRow label="volatility" value={regime.volatility} />
+              <MetricRow label="phase" value={regime.phase} />
+              {recommendations.length > 0 && (
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+                  {recommendations.map((rec, i) => (
+                    <li key={`${i}-${rec}`}>{rec}</li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
           </Card>
         )}
