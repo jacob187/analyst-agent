@@ -8,14 +8,17 @@ fakes at the Tavily / EDGAR boundaries, so the real structured-output parsing,
 step dispatch, argument validation and tool bodies all run.
 """
 
+import logging
 from datetime import date
 
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import StructuredTool
+from pydantic import BaseModel
 
-from agents.graph.analyst_graph import create_planning_workflow
+from agents.graph.analyst_graph import create_planning_workflow, create_worker_node
 from agents.llm_factory import structured_llm
 from agents.model_registry import get_all_models
 from agents.planner import AnalysisStep, QueryPlan
@@ -252,3 +255,47 @@ def test_step_args_convert_to_a_dict_with_later_names_winning():
         args=[{"name": "item", "value": "1.01"}, {"name": " item ", "value": 5.02}],
     )
     assert step.args_dict() == {"item": "5.02"}
+
+
+# ── Argument values are coerced by the tool's schema, or dropped if invalid ──
+
+
+def test_numeric_arg_value_is_accepted():
+    # Providers without strict schema adherence may send the value unquoted.
+    step = AnalysisStep(
+        id=1, action="a", tool="get_8k_item", rationale="r", args=[{"name": "item", "value": 5.02}]
+    )
+    assert step.args[0].value == "5.02"
+
+
+class _LimitArgs(BaseModel):
+    limit: int = 10
+
+
+async def _top_holders(limit: int = 10) -> str:
+    return f"top {limit} holders"
+
+
+async def _run_worker_step(args: list[dict]) -> dict:
+    tool = StructuredTool.from_function(
+        coroutine=_top_holders,
+        name="get_top_holders",
+        description="Largest institutional holders.",
+        args_schema=_LimitArgs,
+    )
+    step = AnalysisStep(id=1, action="look it up", tool=tool.name, rationale="needed", args=args)
+    worker = create_worker_node({tool.name: tool})
+    return (await worker({"step": step, "query": "who holds it?"}))["step_results"][1]
+
+
+async def test_string_arg_value_is_coerced_by_the_tool_schema():
+    assert (await _run_worker_step([{"name": "limit", "value": "3"}]))["raw"] == "top 3 holders"
+
+
+async def test_invalid_args_fall_back_to_the_tool_defaults(caplog):
+    with caplog.at_level(logging.WARNING, logger="agents.graph.analyst_graph"):
+        result = await _run_worker_step([{"name": "limit", "value": "lots"}])
+
+    assert result["error"] is None
+    assert result["raw"] == "top 10 holders"
+    assert any("get_top_holders" in r.getMessage() for r in caplog.records)

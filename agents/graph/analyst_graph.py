@@ -407,16 +407,25 @@ def _step_tool_input(tool: Any, step: AnalysisStep, user_query: str) -> Union[Di
     """The input the worker passes to a planned step's tool.
 
     The step's planned `args` are validated through the tool's args schema,
-    which maps aliases (`topic` -> `query`) and drops unknown names. Fallback
-    rule: a tool with a `query` argument that the plan left blank searches the
-    user's question instead of nothing. Other blank arguments take the
-    schema's default (e.g. `get_8k_item` -> Item 2.02). A tool without a
-    Pydantic args schema (a single-input `Tool`) gets the empty string.
+    which maps aliases (`topic` -> `query`) and drops unknown names. A planned
+    value the schema rejects costs only the arguments, not the step: the tool
+    runs with its schema defaults instead. Fallback rule: a tool with a
+    `query` argument that the plan left blank searches the user's question
+    instead of nothing. Other blank arguments take the schema's default (e.g.
+    `get_8k_item` -> Item 2.02). A tool without a Pydantic args schema (a
+    single-input `Tool`) gets the empty string.
     """
     schema = getattr(tool, "args_schema", None)
     if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
         return ""
-    args = schema.model_validate(step.args_dict()).model_dump()
+    try:
+        args = schema.model_validate(step.args_dict()).model_dump()
+    except ValidationError as e:
+        logger.warning(
+            "Step %s: args %s don't fit tool %s, running it with its defaults: %s",
+            step.id, step.args_dict(), step.tool, e,
+        )
+        args = schema.model_validate({}).model_dump()
     if "query" in args and not str(args["query"]).strip():
         args["query"] = user_query
     return args
