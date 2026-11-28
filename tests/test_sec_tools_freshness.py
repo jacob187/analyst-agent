@@ -28,15 +28,6 @@ TENQ_RISK = "There have been no material changes to the risk factors previously 
 
 
 @pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
-
-
-@pytest.fixture
 def edgar(monkeypatch):
     monkeypatch.delenv("FILING_FRESHNESS_TTL_SECONDS", raising=False)
     fake = FakeEdgar()
@@ -104,7 +95,7 @@ async def _ref_then_concurrent_refresh(edgar, monkeypatch) -> None:
     await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filings, ("10-K",))
 
 
-async def test_section_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, monkeypatch):
+async def test_section_analysis_is_keyed_by_the_filing_read(temp_db, edgar, llm, monkeypatch):
     await _ref_then_concurrent_refresh(edgar, monkeypatch)
 
     out = json.loads(await _ask(llm, "get_risk_factors_summary"))
@@ -116,7 +107,7 @@ async def test_section_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm
     assert await _row("10-K", K1, "risk_10k") is None
 
 
-async def test_balance_sheet_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, monkeypatch):
+async def test_balance_sheet_analysis_is_keyed_by_the_filing_read(temp_db, edgar, llm, monkeypatch):
     del edgar.filings["10-Q"]  # no newer 10-Q: the 10-K's balance sheet is analysed
     await _ref_then_concurrent_refresh(edgar, monkeypatch)
 
@@ -127,7 +118,7 @@ async def test_balance_sheet_analysis_is_keyed_by_the_filing_read(fresh_db, edga
     assert await _row("10-K", K1, "balance") is None
 
 
-async def test_10q_balance_sheet_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, monkeypatch):
+async def test_10q_balance_sheet_analysis_is_keyed_by_the_filing_read(temp_db, edgar, llm, monkeypatch):
     # Request A gets the Q1 ref; a concurrent refresh moves the retriever to
     # Q2 before A reads the balance sheet: the analysis is Q2's.
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
@@ -142,7 +133,7 @@ async def test_10q_balance_sheet_analysis_is_keyed_by_the_filing_read(fresh_db, 
     assert await _row("10-Q", Q1, "balance_10q") is None
 
 
-async def test_8k_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, monkeypatch):
+async def test_8k_analysis_is_keyed_by_the_filing_read(temp_db, edgar, llm, monkeypatch):
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
     assert (await latest_filing(TICKER, "8-K")).accession == E1
     edgar.publish(eightk(E2, "2026-11-10", earnings=False, item_text="CEO resigned."))
@@ -158,7 +149,7 @@ async def test_8k_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, mon
 
 
 @pytest.mark.parametrize("newer_is_earnings", [True, False])
-async def test_8k_input_and_key_come_from_one_filing(fresh_db, edgar, llm, newer_is_earnings):
+async def test_8k_input_and_key_come_from_one_filing(temp_db, edgar, llm, newer_is_earnings):
     # A refresh lands after the overview of E1 (an earnings 8-K) is read but
     # before its analysis input is: the input must still be E1's, saved
     # under E1, never the newer 8-K's text under E1's accession.
@@ -183,7 +174,7 @@ async def test_8k_input_and_key_come_from_one_filing(fresh_db, edgar, llm, newer
 # ── #30: a stored analysis is served without downloading the filing ──────────
 
 
-async def test_fresh_process_serves_stored_10k_and_8k_analyses_without_loading_them(fresh_db, edgar, llm):
+async def test_fresh_process_serves_stored_10k_and_8k_analyses_without_loading_them(temp_db, edgar, llm):
     for name in ("get_risk_factors_summary", "get_balance_sheet_summary", "analyze_latest_8k"):
         await _ask(llm, name)
     assert llm.calls == 3
@@ -198,7 +189,7 @@ async def test_fresh_process_serves_stored_10k_and_8k_analyses_without_loading_t
     assert (tenk_filing.obj_calls, eightk_filing.obj_calls) == loads
 
 
-async def test_without_a_10q_the_stored_10k_analysis_is_served_unread(fresh_db, monkeypatch, llm):
+async def test_without_a_10q_the_stored_10k_analysis_is_served_unread(temp_db, monkeypatch, llm):
     fake = FakeEdgar()
     fake.publish(tenk(K1, "2025-11-01", K1_RISK))
     fake.install(monkeypatch)
@@ -211,7 +202,7 @@ async def test_without_a_10q_the_stored_10k_analysis_is_served_unread(fresh_db, 
     assert fake.filings["10-K"][0].obj_calls == 0
 
 
-async def test_boilerplate_10q_row_is_not_served_in_place_of_the_10k(fresh_db, edgar, llm):
+async def test_boilerplate_10q_row_is_not_served_in_place_of_the_10k(temp_db, edgar, llm):
     # The company page stores risk_10q even for boilerplate 10-Q text; chat
     # still prefers the 10-K's risk factors in that case.
     await db_module.save_filing_analysis(

@@ -18,14 +18,8 @@ from tests.conftest import clear_operator_keys, set_operator_key
 client = TestClient(app)
 
 
-@pytest.fixture(autouse=True)
-def temp_db(tmp_path, monkeypatch):
-    """/env-keys reads today's free-trial usage — keep it off the dev DB."""
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "models.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    asyncio.run(db_module.init_db())
-    yield
-    asyncio.run(db_module.close_db())
+# /env-keys reads today's free-trial usage — keep it off the dev DB.
+pytestmark = pytest.mark.usefixtures("temp_db")
 
 _REQUIRED_MODEL_FIELDS = {"id", "provider", "display_name", "max_context", "thinking_capable", "default"}
 
@@ -289,9 +283,9 @@ class TestUsage:
         assert body == {"signed_in": False, **_NO_UNITS, "global_exhausted": False, **_NO_TRIAL}
 
     @pytest.mark.eval_unit
-    def test_db_failure_returns_nulls_not_500(self, clerk_on, monkeypatch, tmp_path):
+    def test_db_failure_returns_nulls_not_500(self, clerk_on, monkeypatch, temp_db):
         set_operator_key(monkeypatch, get_free_tier_model())
-        conn = sqlite3.connect(tmp_path / "models.db")
+        conn = sqlite3.connect(temp_db)
         conn.execute("DROP TABLE user_llm_usage")
         conn.commit()
         conn.close()

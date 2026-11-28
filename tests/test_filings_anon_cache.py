@@ -9,7 +9,6 @@ Real temp SQLite for the analysis cache; SEC retrieval and the LLM are faked at
 their boundaries.
 """
 
-import asyncio
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,18 +38,7 @@ def client():
 
 
 @pytest.fixture
-def db(tmp_path, monkeypatch):
-    import api.db as db_module
-
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "anon_cache.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    asyncio.run(db_module.init_db())
-    yield
-    asyncio.run(db_module.close_db())
-
-
-@pytest.fixture
-def edgar(db):
+def edgar(temp_db):
     """A filer whose 10-K has every conditional section; yields the retriever
     mock and the fake chat model."""
     tenk_meta, tenq_meta = MagicMock(), MagicMock()

@@ -21,49 +21,38 @@ from api.db import (
 USER_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 
 
-@pytest.fixture
-async def db(tmp_path, monkeypatch):
-    """Isolated SQLite DB for each test."""
-    import api.db as db_mod
-    monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_mod, "_db", None)
-    await init_db()
-    yield
-    await db_mod.close_db()
-
-
 # =========================================================================
 # Companies
 # =========================================================================
 
 class TestCompanies:
-    async def test_ensure_company_creates_row(self, db):
+    async def test_ensure_company_creates_row(self, temp_db):
         await ensure_company("AAPL")
         company = await get_company("AAPL")
         assert company is not None
         assert company["ticker"] == "AAPL"
         assert company["name"] is None  # not enriched yet
 
-    async def test_ensure_company_idempotent(self, db):
+    async def test_ensure_company_idempotent(self, temp_db):
         await ensure_company("AAPL")
         await ensure_company("AAPL")  # should not raise
         companies = await get_companies()
         assert len(companies) == 1
 
-    async def test_ensure_company_uppercases(self, db):
+    async def test_ensure_company_uppercases(self, temp_db):
         await ensure_company("aapl")
         assert (await get_company("AAPL")) is not None
 
-    async def test_get_company_missing(self, db):
+    async def test_get_company_missing(self, temp_db):
         assert (await get_company("XYZ")) is None
 
-    async def test_get_companies_ordered(self, db):
+    async def test_get_companies_ordered(self, temp_db):
         await ensure_company("MSFT")
         await ensure_company("AAPL")
         companies = await get_companies()
         assert len(companies) == 2
 
-    async def test_update_company(self, db):
+    async def test_update_company(self, temp_db):
         await ensure_company("AAPL")
         updated = await update_company("AAPL", name="Apple Inc.", sector="Technology")
         assert updated is True
@@ -71,30 +60,28 @@ class TestCompanies:
         assert company["name"] == "Apple Inc."
         assert company["sector"] == "Technology"
 
-    async def test_update_company_partial(self, db):
+    async def test_update_company_partial(self, temp_db):
         await ensure_company("AAPL")
         await update_company("AAPL", name="Apple Inc.")
         company = await get_company("AAPL")
         assert company["name"] == "Apple Inc."
         assert company["sector"] is None
 
-    async def test_update_company_missing(self, db):
+    async def test_update_company_missing(self, temp_db):
         result = await update_company("XYZ", name="Missing")
         assert result is False
 
 
 class TestWatchlistCompanyIntegration:
-    async def test_add_to_watchlist_creates_company(self, db):
+    async def test_add_to_watchlist_creates_company(self, temp_db):
         await add_to_watchlist("AAPL", USER_A)
         company = await get_company("AAPL")
         assert company is not None
         assert company["ticker"] == "AAPL"
 
-    async def test_watchlist_backfill_on_init(self, tmp_path, monkeypatch):
+    async def test_watchlist_backfill_on_init(self, temp_db_path, monkeypatch):
         """Existing watchlist rows get backfilled into companies on init."""
         import api.db as db_mod
-        monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "backfill.db")
-        monkeypatch.setattr(db_mod, "_db", None)
 
         # First init: create watchlist entries without companies table
         await init_db()
@@ -132,7 +119,7 @@ SAMPLE_TICKERS = [
 
 
 class TestBriefingPersistence:
-    async def test_save_and_retrieve(self, db):
+    async def test_save_and_retrieve(self, temp_db):
         briefing_id = await save_briefing(
             raw_json='{"test": true}',
             market_regime="Bull, Low Vol",
@@ -150,7 +137,7 @@ class TestBriefingPersistence:
         assert recent[0]["thinking"] == "Let me analyze..."
         assert len(recent[0]["tickers"]) == 2
 
-    async def test_save_creates_company_records(self, db):
+    async def test_save_creates_company_records(self, temp_db):
         """save_briefing defensively upserts companies for each ticker."""
         await save_briefing(
             raw_json="{}", market_regime="Bear", market_positioning="Reduce",
@@ -160,7 +147,7 @@ class TestBriefingPersistence:
         assert (await get_company("AAPL")) is not None
         assert (await get_company("XOM")) is not None
 
-    async def test_get_briefing_history_filters_by_ticker(self, db):
+    async def test_get_briefing_history_filters_by_ticker(self, temp_db):
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="Long",
             alerts_json="[]", thinking=None, tickers=SAMPLE_TICKERS,
@@ -178,7 +165,7 @@ class TestBriefingPersistence:
         msft_history = await get_briefing_history("MSFT", USER_A, days=30)
         assert len(msft_history) == 0
 
-    async def test_get_recent_briefings_ordered(self, db):
+    async def test_get_recent_briefings_ordered(self, temp_db):
         await save_briefing(
             raw_json="{}", market_regime="First", market_positioning="...",
             alerts_json="[]", thinking=None, tickers=SAMPLE_TICKERS[:1],
@@ -194,7 +181,7 @@ class TestBriefingPersistence:
         # Most recent first
         assert recent[0]["market_regime"] == "Second"
 
-    async def test_get_recent_briefings_respects_limit(self, db):
+    async def test_get_recent_briefings_respects_limit(self, temp_db):
         for i in range(5):
             await save_briefing(
                 raw_json="{}", market_regime=f"Briefing {i}",
@@ -205,7 +192,7 @@ class TestBriefingPersistence:
         recent = await get_recent_briefings(user_id=USER_A, limit=3)
         assert len(recent) == 3
 
-    async def test_get_recent_briefings_none_user_returns_empty(self, db):
+    async def test_get_recent_briefings_none_user_returns_empty(self, temp_db):
         """When user_id is None, return empty list (safety guard)."""
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="...",
@@ -214,7 +201,7 @@ class TestBriefingPersistence:
         )
         assert await get_recent_briefings(user_id=None) == []
 
-    async def test_legacy_ticker_dict_round_trips_to_news_items(self, db):
+    async def test_legacy_ticker_dict_round_trips_to_news_items(self, temp_db):
         """Legacy {news_summary, news_url} ticker dicts gain a one-item news_items list on read."""
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="...",
@@ -231,7 +218,7 @@ class TestBriefingPersistence:
             {"headline": "Apple Q2 earnings beat", "url": "https://example.com/aapl", "published_at": None}
         ]
 
-    async def test_news_items_list_round_trips(self, db):
+    async def test_news_items_list_round_trips(self, temp_db):
         """A ticker dict with the new news_items list survives a save/read cycle."""
         tickers = [{
             "ticker": "AAPL", "price": 180.50, "change_pct": -1.23,
@@ -262,7 +249,7 @@ class TestBriefingPersistence:
 # =========================================================================
 
 class TestFilingsCache:
-    async def test_save_and_retrieve(self, db):
+    async def test_save_and_retrieve(self, temp_db):
         filing_id = await save_filing_metadata(
             ticker="AAPL",
             form_type="10-K",
@@ -279,11 +266,11 @@ class TestFilingsCache:
         assert filings[0]["accession_number"] == "0000320193-25-000106"
         assert filings[0]["downloaded_at"] is None
 
-    async def test_save_creates_company(self, db):
+    async def test_save_creates_company(self, temp_db):
         await save_filing_metadata("TSLA", "10-Q", "2025-07-25")
         assert (await get_company("TSLA")) is not None
 
-    async def test_filter_by_form_type(self, db):
+    async def test_filter_by_form_type(self, temp_db):
         await save_filing_metadata("AAPL", "10-K", "2025-10-30")
         await save_filing_metadata("AAPL", "10-Q", "2025-07-30")
         await save_filing_metadata("AAPL", "10-Q", "2025-04-30")
@@ -294,14 +281,14 @@ class TestFilingsCache:
         tenq = await get_filing_metadata("AAPL", form_type="10-Q")
         assert len(tenq) == 2
 
-    async def test_mark_downloaded(self, db):
+    async def test_mark_downloaded(self, temp_db):
         filing_id = await save_filing_metadata("AAPL", "10-K", "2025-10-30")
         assert (await mark_filing_downloaded(filing_id)) is True
 
         filings = await get_filing_metadata("AAPL")
         assert filings[0]["downloaded_at"] is not None
 
-    async def test_filing_id_as_future_fk(self, db):
+    async def test_filing_id_as_future_fk(self, temp_db):
         """The filing ID is a UUID that can serve as FK to a pgvector table."""
         filing_id = await save_filing_metadata("AAPL", "10-K", "2025-10-30")
         # Verify it's a valid UUID string

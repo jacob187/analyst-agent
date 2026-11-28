@@ -459,27 +459,11 @@ class TestFilingsPartialData:
 # ── Daily LLM budget (operator-paid only) ─────────────────────────────────
 
 
-@pytest.fixture
-def budget_db(tmp_path, monkeypatch):
-    import api.db as db_module
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "budget.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    # init_db is async, but TestClient drives the FastAPI app which has
-    # init_db in its lifespan. Force the connection open eagerly so
-    # increment_llm_usage finds the table on the very first call.
-    # asyncio.run owns its loop: get_event_loop() here picks up whatever
-    # loop the previous test left behind, which may be closed.
-    import asyncio as _asyncio
-    _asyncio.run(db_module.init_db())
-    yield
-    _asyncio.run(db_module.close_db())
-
-
 class TestFilingsLLMBudget:
     """The daily budget gate fires when the request's provider key comes from
     server env (operator pays). BYOK requests bypass it."""
 
-    def test_byok_bypasses_budget(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_byok_bypasses_budget(self, client, mock_filings_deps, temp_db, monkeypatch):
         """Header-supplied key (BYOK) is not charged against the operator's budget."""
         from api import llm_concurrency
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 1)
@@ -491,7 +475,7 @@ class TestFilingsLLMBudget:
             assert resp.status_code == 200
         assert llm_usage("user_byoktest") == 0
 
-    def test_env_key_subject_to_budget(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_env_key_subject_to_budget(self, client, mock_filings_deps, temp_db, monkeypatch):
         """When the key resolves from env (no header), the daily budget applies:
         a request generates sections until the budget is spent and lists the
         rest in `budget_exceeded`; the next one has every uncached section
@@ -519,7 +503,7 @@ class TestFilingsLLMBudget:
         assert llm_usage("user_envbudget") == 2
 
     def test_stream_stops_generating_when_budget_runs_out(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         """Sections past the budget are refused with their own status; the
         ones generated before it ran out still stream, and the stream completes."""
@@ -540,7 +524,7 @@ class TestFilingsLLMBudget:
         assert llm_usage("user_streambudget") == 2
 
     def test_stream_over_budget_refuses_each_uncached_section(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         import asyncio as _asyncio
         import api.db as db_module
@@ -580,7 +564,7 @@ _UNCACHED_STEPS = {"10-K/balance", "10-Q/risk_10q", "10-Q/mda_10q", "8-K/earning
 
 class TestSpentBudgetServesCache:
     def test_stream_serves_cached_sections_and_refuses_the_rest(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         _spent_budget(mock_filings_deps, monkeypatch, "user_spentstream")
         _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
@@ -597,7 +581,7 @@ class TestSpentBudgetServesCache:
         assert llm_usage("user_spentstream") == 1
 
     def test_json_serves_cached_sections_and_lists_refused_ones(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         _spent_budget(mock_filings_deps, monkeypatch, "user_spentjson")
         _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
@@ -610,7 +594,7 @@ class TestSpentBudgetServesCache:
         assert llm_usage("user_spentjson") == 1
 
     def test_json_refused_eightk_reports_the_budget_not_missing_data(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         _spent_budget(mock_filings_deps, monkeypatch, "user_spent8k")
 
@@ -643,7 +627,7 @@ def _spent_global_budget(deps, monkeypatch):
 
 class TestSpentGlobalBudget:
     def test_json_refuses_uncached_sections_with_the_global_message(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         from api import llm_concurrency
         _spent_global_budget(mock_filings_deps, monkeypatch)
@@ -657,7 +641,7 @@ class TestSpentGlobalBudget:
         assert llm_usage("user_globaljson") == 0
 
     def test_stream_refuses_uncached_sections_with_the_global_message(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         from api import llm_concurrency
         _spent_global_budget(mock_filings_deps, monkeypatch)
@@ -934,7 +918,7 @@ def _generated(events):
 
 
 class TestBudgetChargedPerSection:
-    def test_n_uncached_sections_charge_n(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_n_uncached_sections_charge_n(self, client, mock_filings_deps, temp_db, monkeypatch):
         _core_only(mock_filings_deps)  # risk/mda/balance 10-K, risk/mda 10-Q, 8-K earnings
         _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
@@ -943,7 +927,7 @@ class TestBudgetChargedPerSection:
         assert resp.status_code == 200
         assert llm_usage(_ENV_USER) == 4
 
-    def test_stream_n_uncached_sections_charge_n(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_stream_n_uncached_sections_charge_n(self, client, mock_filings_deps, temp_db, monkeypatch):
         _core_only(mock_filings_deps)
         _cached_only(mock_filings_deps, {"balance"})
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
@@ -954,7 +938,7 @@ class TestBudgetChargedPerSection:
         assert llm_usage(_ENV_USER) == 5
 
     def test_section_refused_a_dispatch_slot_charges_nothing(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, mock_filings_deps, temp_db, monkeypatch
     ):
         from api import llm_concurrency
         _core_only(mock_filings_deps)
@@ -968,7 +952,7 @@ class TestBudgetChargedPerSection:
         assert mock_filings_deps["llm"].calls == 0
         assert llm_usage(_ENV_USER) == 0
 
-    def test_fully_cached_charges_nothing(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_fully_cached_charges_nothing(self, client, mock_filings_deps, temp_db, monkeypatch):
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         mock_filings_deps["get_cache"].return_value = {
             "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
@@ -977,7 +961,7 @@ class TestBudgetChargedPerSection:
         assert resp.status_code == 200
         assert llm_usage(_ENV_USER) == 0
 
-    def test_fully_cached_served_even_when_over_budget(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_fully_cached_served_even_when_over_budget(self, client, mock_filings_deps, temp_db, monkeypatch):
         import asyncio as _asyncio
         import api.db as db_module
         from api import llm_concurrency
@@ -991,7 +975,7 @@ class TestBudgetChargedPerSection:
         assert resp.status_code == 200
         assert llm_usage(_ENV_USER) == 1
 
-    def test_stream_fully_cached_charges_nothing(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_stream_fully_cached_charges_nothing(self, client, mock_filings_deps, temp_db, monkeypatch):
         _core_only(mock_filings_deps)
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         mock_filings_deps["get_cache"].return_value = {
@@ -1001,7 +985,7 @@ class TestBudgetChargedPerSection:
         assert events[-1]["type"] == "complete"
         assert llm_usage(_ENV_USER) == 0
 
-    def test_stream_cache_only_miss_charges_nothing(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_stream_cache_only_miss_charges_nothing(self, client, mock_filings_deps, temp_db, monkeypatch):
         """Failed-extraction sections never generate, so their cache misses cost nothing."""
         _core_only(mock_filings_deps)
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
@@ -1047,7 +1031,7 @@ class TestFilingsOperatorKeyAllowlist:
         priv, _ = rsa_keypair
         return {"X-Clerk-Session-Token": _make_token(priv)}
 
-    def test_non_lendable_model_needs_own_key(self, client, mock_filings_deps, budget_db, signed_in):
+    def test_non_lendable_model_needs_own_key(self, client, mock_filings_deps, temp_db, signed_in):
         _core_only(mock_filings_deps)
         headers = {**signed_in, "X-Model-Id": _google_model(lendable=False).id}
 
@@ -1063,7 +1047,7 @@ class TestFilingsOperatorKeyAllowlist:
         assert mock_filings_deps["llm"].calls == 0
         assert llm_usage(TEST_SUB) == 0
 
-    def test_lendable_model_runs_on_operator_key(self, client, mock_filings_deps, budget_db, signed_in):
+    def test_lendable_model_runs_on_operator_key(self, client, mock_filings_deps, temp_db, signed_in):
         _core_only(mock_filings_deps)
         headers = {**signed_in, "X-Model-Id": _google_model(lendable=True).id}
 
@@ -1071,7 +1055,7 @@ class TestFilingsOperatorKeyAllowlist:
         assert len(_generated(events)) == 6
         assert llm_usage(TEST_SUB) == 6
 
-    def test_sections_are_charged_by_the_models_price(self, client, mock_filings_deps, budget_db, signed_in):
+    def test_sections_are_charged_by_the_models_price(self, client, mock_filings_deps, temp_db, signed_in):
         """One budget unit is one default-model call: a pricier lendable
         model's section costs its price ratio in units."""
         from tests.test_llm_budget import budget_units
@@ -1089,7 +1073,7 @@ class TestFilingsOperatorKeyAllowlist:
         assert len(_generated(events)) == 6
         assert llm_usage(TEST_SUB) == 6 * budget_units(model)
 
-    def test_own_key_runs_non_lendable_model(self, client, mock_filings_deps, budget_db, signed_in):
+    def test_own_key_runs_non_lendable_model(self, client, mock_filings_deps, temp_db, signed_in):
         _core_only(mock_filings_deps)
 
         events = _stream_events(

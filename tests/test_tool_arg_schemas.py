@@ -263,17 +263,13 @@ class _FakeTavilyClient:
 
 
 @pytest.fixture
-async def boundaries(tmp_path, monkeypatch):
+def boundaries(temp_db, monkeypatch):
     """Fakes at every external boundary the tool bodies reach, so the real
     implementations run behind the argument layer under test: an in-memory
     EDGAR plus a fake chat model (tests/sec_fakes.py; `_build("sec")`),
     yfinance's ``Ticker``, Tavily's search and research clients, and a temp
     SQLite DB (analysis cache, briefings)."""
     from agents.technical_workflow import indicator_window
-
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
 
     edgar = FakeEdgar()
     edgar.publish(tenk("0000320193-25-000101", "2025-11-01", "10-K risk: supply chain."))
@@ -287,7 +283,6 @@ async def boundaries(tmp_path, monkeypatch):
     monkeypatch.setattr(research_tools, "TavilyClient", _FakeTavilyClient)
     yield
     indicator_window._retriever_cache.clear()
-    await db_module.close_db()
 
 
 def _assert_ran(name: str, out: str) -> None:
@@ -462,15 +457,6 @@ async def test_trial_metering_still_applies_to_structured_news_calls(tavily):
 # ── Briefing: days arrives as int, numeric string, junk, or not at all ───────
 
 
-@pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
-
-
 @pytest.mark.parametrize(
     ("args", "window"),
     [
@@ -483,7 +469,7 @@ async def fresh_db(tmp_path, monkeypatch):
         ("30", 30),
     ],
 )
-async def test_briefing_history_days_argument(fresh_db, args, window):
+async def test_briefing_history_days_argument(temp_db, args, window):
     await db_module.save_briefing(
         raw_json="{}",
         market_regime="Bull",
@@ -502,7 +488,7 @@ async def test_briefing_history_days_argument(fresh_db, args, window):
     assert "BULLISH" in out
 
 
-async def test_latest_briefing_accepts_named_arguments(fresh_db):
+async def test_latest_briefing_accepts_named_arguments(temp_db):
     tools = {t.name: t for t in briefing_tools.create_briefing_tools("AAPL", user_id=USER_ID)}
     out = await tools["get_latest_briefing"].ainvoke({"ticker": "AAPL", "limit": 3})
     assert out == "No briefings have been generated yet."

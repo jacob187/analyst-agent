@@ -128,6 +128,38 @@ def _close_db_at_session_end(_default_db_guard):
         asyncio.run(db.close_db())
 
 
+@pytest.fixture
+def temp_db_path(tmp_path, monkeypatch):
+    """Point `api.db` at a fresh SQLite file in `tmp_path` without creating it.
+
+    For tests that run the schema setup themselves (the app lifespan, a
+    specific event loop). Yields the path.
+    """
+    from api import db
+
+    path = tmp_path / "test.db"
+    monkeypatch.setattr(db, "DB_PATH", path)
+    monkeypatch.setattr(db, "_db", None)
+    yield path
+
+
+@pytest.fixture
+def temp_db(temp_db_path):
+    """A fresh, schema-initialised SQLite file per test (real DB, no mocks).
+
+    Yields the path. Sync on purpose, so sync tests (TestClient) and async tests
+    share it: each asyncio.run owns its loop, and the connection's worker thread
+    is loop-independent.
+    """
+    import asyncio
+
+    from api import db
+
+    asyncio.run(db.init_db())
+    yield temp_db_path
+    asyncio.run(db.close_db())
+
+
 @pytest.fixture(autouse=True)
 def _reset_rate_limit_state():
     """Clear in-memory rate-limit caches between tests so REST tests that

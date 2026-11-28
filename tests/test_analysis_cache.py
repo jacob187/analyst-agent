@@ -40,15 +40,6 @@ USER = "user_analysiscache"
 
 
 @pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
-
-
-@pytest.fixture
 def edgar(monkeypatch):
     monkeypatch.delenv("FILING_FRESHNESS_TTL_SECONDS", raising=False)
     fake = FakeEdgar()
@@ -89,7 +80,7 @@ def _restart_process() -> None:
 # ── AC1 / AC2: hit serves without LLM; miss generates once under the page's key ──
 
 
-async def test_cached_analysis_served_without_llm_call(fresh_db, edgar, llm):
+async def test_cached_analysis_served_without_llm_call(temp_db, edgar, llm):
     stored = {"summary": "cached by the company page", "key_risks": ["x"]}
     await db_module.save_filing_analysis(TICKER, "10-K", K1, "risk_10k", json.dumps(stored))
 
@@ -99,7 +90,7 @@ async def test_cached_analysis_served_without_llm_call(fresh_db, edgar, llm):
     assert _stored_part(out) == stored
 
 
-async def test_cache_miss_generates_once_and_saves_under_company_page_key(fresh_db, edgar, llm):
+async def test_cache_miss_generates_once_and_saves_under_company_page_key(temp_db, edgar, llm):
     out = json.loads(await _ask(llm, "get_risk_factors_summary"))
 
     assert llm.calls == 1
@@ -110,7 +101,7 @@ async def test_cache_miss_generates_once_and_saves_under_company_page_key(fresh_
     assert llm.calls == 1
 
 
-async def test_substantive_10q_section_is_keyed_to_the_10q(fresh_db, edgar, llm):
+async def test_substantive_10q_section_is_keyed_to_the_10q(temp_db, edgar, llm):
     out = json.loads(await _ask(llm, "get_mda_summary"))
 
     assert "TENQ-MDA-1" in llm.prompts[0]
@@ -118,7 +109,7 @@ async def test_substantive_10q_section_is_keyed_to_the_10q(fresh_db, edgar, llm)
     assert await _row("10-Q", Q1, "mda_10q") == _stored_part(out)
 
 
-async def test_concurrent_identical_misses_generate_once(fresh_db, edgar, llm):
+async def test_concurrent_identical_misses_generate_once(temp_db, edgar, llm):
     llm.delay = 0.05
     first, second = await asyncio.gather(
         _ask(llm, "get_risk_factors_summary"), _ask(llm, "get_risk_factors_summary"),
@@ -127,7 +118,7 @@ async def test_concurrent_identical_misses_generate_once(fresh_db, edgar, llm):
     assert _stored_part(json.loads(first)) == _stored_part(json.loads(second))
 
 
-async def test_failed_analysis_is_not_saved(fresh_db, edgar):
+async def test_failed_analysis_is_not_saved(temp_db, edgar):
     broken = FakeListChatModel(responses=["this is not JSON"])
     out = await _tools(broken)["get_risk_factors_summary"].ainvoke("")
 
@@ -135,11 +126,9 @@ async def test_failed_analysis_is_not_saved(fresh_db, edgar):
     assert await _row("10-K", K1, "risk_10k") is None
 
 
-async def test_works_uncached_when_db_is_unusable(tmp_path, monkeypatch, edgar, llm):
+async def test_works_uncached_when_db_is_unusable(temp_db_path, edgar, llm):
     # Tables never created (e.g. a script that skipped init_db): read and save
     # fail, the tool still answers.
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "uninitialised.db")
-    monkeypatch.setattr(db_module, "_db", None)
     try:
         out = json.loads(await _ask(llm, "get_risk_factors_summary"))
     finally:
@@ -152,7 +141,7 @@ async def test_works_uncached_when_db_is_unusable(tmp_path, monkeypatch, edgar, 
 # ── AC4: a fresh process reuses the DB ─────────────────────────────────────────
 
 
-async def test_second_question_in_fresh_process_makes_no_llm_calls(fresh_db, edgar, llm):
+async def test_second_question_in_fresh_process_makes_no_llm_calls(temp_db, edgar, llm):
     await _ask(llm, "get_all_summaries")
     await _ask(llm, "analyze_latest_8k")
     assert llm.calls == 4
@@ -168,7 +157,7 @@ async def test_second_question_in_fresh_process_makes_no_llm_calls(fresh_db, edg
 # ── AC5: freshness check before serving ────────────────────────────────────────
 
 
-async def test_no_newer_filing_serves_cached_analysis(fresh_db, edgar, llm, monkeypatch):
+async def test_no_newer_filing_serves_cached_analysis(temp_db, edgar, llm, monkeypatch):
     await _ask(llm, "get_risk_factors_summary")
     requests = edgar.requests
 
@@ -180,7 +169,7 @@ async def test_no_newer_filing_serves_cached_analysis(fresh_db, edgar, llm, monk
     assert out["filing_reference"]["accession"] == K1
 
 
-async def test_newer_10k_is_analysed_and_cited(fresh_db, edgar, llm, monkeypatch):
+async def test_newer_10k_is_analysed_and_cited(temp_db, edgar, llm, monkeypatch):
     await _ask(llm, "get_risk_factors_summary")
     edgar.publish(tenk(K2, "2026-11-01", TENK_RISK_2))
 
@@ -195,7 +184,7 @@ async def test_newer_10k_is_analysed_and_cited(fresh_db, edgar, llm, monkeypatch
     assert await _row("10-K", K1, "risk_10k") is not None
 
 
-async def test_newer_8k_is_analysed_and_cited(fresh_db, edgar, llm, monkeypatch):
+async def test_newer_8k_is_analysed_and_cited(temp_db, edgar, llm, monkeypatch):
     first = json.loads(await _ask(llm, "analyze_latest_8k"))
     assert first["filing_reference"]["accession"] == E1
     edgar.publish(eightk(E2, "2026-11-10", earnings=False, item_text="CEO resigned effective today."))
@@ -214,7 +203,7 @@ async def test_newer_8k_is_analysed_and_cited(fresh_db, edgar, llm, monkeypatch)
     assert await _row("8-K", E2, "event") == _stored_part(out)
 
 
-async def test_edgar_outage_after_ttl_serves_the_stored_analyses(fresh_db, edgar, llm, monkeypatch):
+async def test_edgar_outage_after_ttl_serves_the_stored_analyses(temp_db, edgar, llm, monkeypatch):
     # The TTL lapsed and EDGAR is down: the stale ref still names the
     # retriever's filing, so its stored analysis is served (no LLM call).
     risk = json.loads(await _ask(llm, "get_risk_factors_summary"))
@@ -244,7 +233,7 @@ def clock(monkeypatch):
     return fake
 
 
-async def test_failed_lookup_backs_off_and_serves_stale(fresh_db, edgar, llm, clock, monkeypatch):
+async def test_failed_lookup_backs_off_and_serves_stale(temp_db, edgar, llm, clock, monkeypatch):
     # During an outage only the first call asks EDGAR; callers in the
     # backoff window, concurrent or later, are served the stale ref at once.
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
@@ -262,7 +251,7 @@ async def test_failed_lookup_backs_off_and_serves_stale(fresh_db, edgar, llm, cl
     assert llm.calls == 1
 
 
-async def test_lookup_recovers_after_the_backoff(fresh_db, edgar, llm, clock, monkeypatch):
+async def test_lookup_recovers_after_the_backoff(temp_db, edgar, llm, clock, monkeypatch):
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
     monkeypatch.setenv("FILING_LOOKUP_FAILURE_BACKOFF_SECONDS", "60")
     await _ask(llm, "get_risk_factors_summary")
@@ -287,7 +276,7 @@ async def test_lookup_recovers_after_the_backoff(fresh_db, edgar, llm, clock, mo
     assert edgar.failed_companies == 2
 
 
-async def test_backoff_never_hides_a_lookup_with_nothing_stale(fresh_db, edgar, llm, clock, monkeypatch):
+async def test_backoff_never_hides_a_lookup_with_nothing_stale(temp_db, edgar, llm, clock, monkeypatch):
     # A ticker with no cached ref has nothing to serve, so a call inside the
     # backoff window still asks EDGAR (and fails until it is back).
     monkeypatch.setenv("FILING_LOOKUP_FAILURE_BACKOFF_SECONDS", "60")
@@ -307,13 +296,13 @@ def test_failure_backoff_defaults_and_env_override(monkeypatch):
     assert analysis_cache.lookup_failure_backoff_seconds() == 60
 
 
-async def test_edgar_outage_with_nothing_cached_still_fails(fresh_db, edgar, llm):
+async def test_edgar_outage_with_nothing_cached_still_fails(temp_db, edgar, llm):
     edgar.outage = RuntimeError("EDGAR 429")
     out = await _ask(llm, "get_risk_factors_summary")
     assert out.startswith("Failed to analyze risk factors") and "EDGAR 429" in out
 
 
-async def test_event_8k_without_item_text_is_not_analysed(fresh_db, monkeypatch, llm):
+async def test_event_8k_without_item_text_is_not_analysed(temp_db, monkeypatch, llm):
     fake = FakeEdgar()
     fake.publish(eightk(E1, "2026-01-30", earnings=False, item_text=""))
     fake.install(monkeypatch)
@@ -325,7 +314,7 @@ async def test_event_8k_without_item_text_is_not_analysed(fresh_db, monkeypatch,
     assert await _row("8-K", E1, "event") is None
 
 
-async def test_event_8k_without_item_text_still_serves_cached_analysis(fresh_db, monkeypatch, llm):
+async def test_event_8k_without_item_text_still_serves_cached_analysis(temp_db, monkeypatch, llm):
     fake = FakeEdgar()
     fake.publish(eightk(E1, "2026-01-30", earnings=False, item_text=""))
     fake.install(monkeypatch)
@@ -341,7 +330,7 @@ async def test_event_8k_without_item_text_still_serves_cached_analysis(fresh_db,
 # ── AC6: every served analysis cites its filing ────────────────────────────────
 
 
-async def test_served_analysis_carries_filing_reference(fresh_db, edgar, llm):
+async def test_served_analysis_carries_filing_reference(temp_db, edgar, llm):
     generated = json.loads(await _ask(llm, "get_balance_sheet_summary"))
     cached = json.loads(await _ask(llm, "get_balance_sheet_summary"))
 
@@ -352,7 +341,7 @@ async def test_served_analysis_carries_filing_reference(fresh_db, edgar, llm):
     assert cached["filing_reference"] == ref
 
 
-async def test_filing_reference_is_not_stored(fresh_db, edgar, llm):
+async def test_filing_reference_is_not_stored(temp_db, edgar, llm):
     await _ask(llm, "get_balance_sheet_summary")
     assert "filing_reference" not in await _row("10-Q", Q1, "balance_10q")
 
@@ -364,7 +353,7 @@ def _balance_text(filing) -> str:
     return filing.report.financials.balance_sheet().to_dataframe().to_string()
 
 
-async def test_balance_sheet_summary_analyses_the_newer_10q(fresh_db, edgar, llm):
+async def test_balance_sheet_summary_analyses_the_newer_10q(temp_db, edgar, llm):
     out = json.loads(await _ask(llm, "get_balance_sheet_summary"))
 
     assert llm.calls == 1
@@ -375,7 +364,7 @@ async def test_balance_sheet_summary_analyses_the_newer_10q(fresh_db, edgar, llm
     assert await _row("10-K", K1, "balance") is None
 
 
-async def test_balance_sheet_summary_uses_the_10k_when_it_is_newer(fresh_db, edgar, llm):
+async def test_balance_sheet_summary_uses_the_10k_when_it_is_newer(temp_db, edgar, llm):
     edgar.publish(tenk(K2, "2026-11-01", TENK_RISK_2))
 
     out = json.loads(await _ask(llm, "get_balance_sheet_summary"))
@@ -385,7 +374,7 @@ async def test_balance_sheet_summary_uses_the_10k_when_it_is_newer(fresh_db, edg
     assert await _row("10-K", K2, "balance") == _stored_part(out)
 
 
-async def test_balance_sheet_summary_falls_back_when_the_10q_has_none(fresh_db, monkeypatch, llm):
+async def test_balance_sheet_summary_falls_back_when_the_10q_has_none(temp_db, monkeypatch, llm):
     fake = FakeEdgar()
     fake.publish(tenk(K1, "2025-11-01", TENK_RISK_1))
     fake.publish(tenq(Q1, "2026-02-01", TENQ_RISK, balance_sheet=False))
@@ -399,7 +388,7 @@ async def test_balance_sheet_summary_falls_back_when_the_10q_has_none(fresh_db, 
     assert await _row("10-Q", Q1, "balance_10q") is None
 
 
-async def test_get_or_analyze_miss_without_generator_returns_none(fresh_db):
+async def test_get_or_analyze_miss_without_generator_returns_none(temp_db):
     assert await get_or_analyze(TICKER, FilingRef("10-K", K1, "2025-11-01"), "risk_10k") is None
 
 
@@ -435,7 +424,7 @@ async def test_concurrent_first_lookups_share_one_sec_request(edgar):
     assert edgar.companies == 1
 
 
-async def test_evicted_retriever_does_not_pair_old_ref_with_new_text(fresh_db, edgar, llm, monkeypatch):
+async def test_evicted_retriever_does_not_pair_old_ref_with_new_text(temp_db, edgar, llm, monkeypatch):
     # The retriever LRU drops the ticker while its 10-K ref is still within
     # the TTL; a newer 10-K lands meanwhile. The replacement retriever loads
     # the new 10-K, so the ref must be looked up again — never key the new
@@ -493,7 +482,7 @@ async def test_unsupported_form_is_refused(edgar):
 # ── Chat charging: LLM calls run with the chat run's callbacks ─────────────────
 
 
-async def test_all_summaries_llm_calls_reach_run_callbacks(fresh_db, edgar, llm):
+async def test_all_summaries_llm_calls_reach_run_callbacks(temp_db, edgar, llm):
     charger = LLMCallCharger(USER, used=BudgetUsage(user=0, overall=0))
     out = await _ask(llm, "get_all_summaries", config={"callbacks": [charger]})
 
@@ -503,14 +492,14 @@ async def test_all_summaries_llm_calls_reach_run_callbacks(fresh_db, edgar, llm)
     assert await db_module.get_llm_usage(USER) == 3
 
 
-async def test_cache_hits_charge_nothing(fresh_db, edgar, llm):
+async def test_cache_hits_charge_nothing(temp_db, edgar, llm):
     await _ask(llm, "get_all_summaries")
     charger = LLMCallCharger(USER, used=BudgetUsage(user=0, overall=0))
     await _ask(llm, "get_all_summaries", config={"callbacks": [charger]})
     assert await charger.settle() == 0
 
 
-async def test_graph_worker_charges_the_runs_callbacks(fresh_db, edgar, llm):
+async def test_graph_worker_charges_the_runs_callbacks(temp_db, edgar, llm):
     # The planner path: the step worker awaits `tool.ainvoke("")` with no
     # config of its own; the run's callbacks must still reach the SEC LLM calls.
     from langgraph.graph import END, StateGraph
@@ -576,7 +565,7 @@ def page(monkeypatch, llm):
     return get
 
 
-async def test_chat_serves_the_company_pages_analysis(fresh_db, edgar, llm, page):
+async def test_chat_serves_the_company_pages_analysis(temp_db, edgar, llm, page):
     data = await page()
     page_risk = data["tenk"]["risk_10k"]
     calls = llm.calls
@@ -588,7 +577,7 @@ async def test_chat_serves_the_company_pages_analysis(fresh_db, edgar, llm, page
     assert _stored_part(chat_risk) == await _row("10-K", K1, "risk_10k")
 
 
-async def test_company_page_serves_chats_analysis(fresh_db, edgar, llm, page):
+async def test_company_page_serves_chats_analysis(temp_db, edgar, llm, page):
     chat_risk = json.loads(await _ask(llm, "get_risk_factors_summary"))
     chat_8k = json.loads(await _ask(llm, "analyze_latest_8k"))
     assert llm.calls == 2
@@ -601,7 +590,7 @@ async def test_company_page_serves_chats_analysis(fresh_db, edgar, llm, page):
     assert data["eightk"]["analysis"] == chat_8k
 
 
-async def test_chat_and_page_balance_analyses_never_overwrite_each_other(fresh_db, edgar, llm, page):
+async def test_chat_and_page_balance_analyses_never_overwrite_each_other(temp_db, edgar, llm, page):
     # The page analyses the 10-K's balance sheet; chat the newer 10-Q's.
     # Different inputs, so each is stored under its own filing's key.
     data = await page()
@@ -616,7 +605,7 @@ async def test_chat_and_page_balance_analyses_never_overwrite_each_other(fresh_d
     assert (await page())["tenk"]["balance"] == data["tenk"]["balance"]
 
 
-async def test_company_page_and_chat_share_the_freshness_lookup(fresh_db, edgar, llm, page, monkeypatch):
+async def test_company_page_and_chat_share_the_freshness_lookup(temp_db, edgar, llm, page, monkeypatch):
     await page()
     requests = edgar.requests
 

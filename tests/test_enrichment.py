@@ -6,19 +6,8 @@ from api.db import init_db, ensure_company, get_company, update_company
 from api.enrichment import enrich_company
 
 
-@pytest.fixture
-async def db(tmp_path, monkeypatch):
-    """Isolated SQLite DB for each test."""
-    import api.db as db_mod
-    monkeypatch.setattr(db_mod, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_mod, "_db", None)
-    await init_db()
-    yield
-    await db_mod.close_db()
-
-
 class TestEnrichCompany:
-    async def test_enriches_from_yfinance(self, db):
+    async def test_enriches_from_yfinance(self, temp_db):
         await ensure_company("AAPL")
 
         mock_retriever = MagicMock()
@@ -40,7 +29,7 @@ class TestEnrichCompany:
         company = await get_company("AAPL")
         assert company["name"] == "Apple Inc."
 
-    async def test_skips_if_already_enriched(self, db):
+    async def test_skips_if_already_enriched(self, temp_db):
         await ensure_company("AAPL")
         await update_company("AAPL", name="Apple Inc.", sector="Technology")
 
@@ -51,11 +40,11 @@ class TestEnrichCompany:
 
         assert result["name"] == "Apple Inc."
 
-    async def test_returns_none_for_unknown_ticker(self, db):
+    async def test_returns_none_for_unknown_ticker(self, temp_db):
         result = await enrich_company("ZZZZ")
         assert result is None
 
-    async def test_handles_yfinance_error(self, db):
+    async def test_handles_yfinance_error(self, temp_db):
         await ensure_company("AAPL")
 
         with patch(

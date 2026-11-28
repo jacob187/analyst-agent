@@ -57,13 +57,7 @@ _ROW = {
 }
 
 
-@pytest.fixture(autouse=True)
-async def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
+pytestmark = pytest.mark.usefixtures("temp_db")
 
 
 def _edgar(monkeypatch, *, has_earnings: bool = True, has_8k: bool = True) -> FakeEdgar:

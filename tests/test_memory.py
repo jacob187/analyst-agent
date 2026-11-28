@@ -278,24 +278,18 @@ class TestCompressHistory:
         assert "[CONVERSATION SUMMARY]" not in prompt_text
         assert "PRIOR SUMMARY:" in prompt_text
 
-    async def test_persists_summary_to_db(self, mock_llm, tmp_path, monkeypatch):
+    async def test_persists_summary_to_db(self, mock_llm, temp_db):
         """The summary is written to the session row in the background."""
         import asyncio
         import api.db as db_module
 
-        monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "memory.db")
-        monkeypatch.setattr(db_module, "_db", None)
-        await db_module.init_db()
-        try:
-            session_id = await db_module.create_session("AAPL", "user_memorytest")
-            history = _make_history(RECENT_MESSAGES_TO_KEEP + 2)
-            await compress_history(session_id, history, mock_llm)
+        session_id = await db_module.create_session("AAPL", "user_memorytest")
+        history = _make_history(RECENT_MESSAGES_TO_KEEP + 2)
+        await compress_history(session_id, history, mock_llm)
 
-            await asyncio.gather(*db_module._background_writes)
-            session = await db_module.get_session(session_id)
-            assert session["summary"] == "Summarised: user asked about AAPL financials."
-        finally:
-            await db_module.close_db()
+        await asyncio.gather(*db_module._background_writes)
+        session = await db_module.get_session(session_id)
+        assert session["summary"] == "Summarised: user asked about AAPL financials."
 
     async def test_result_is_human_message_type(self, mock_llm):
         """The summary placeholder must be a HumanMessage so the LLM reads it as context."""

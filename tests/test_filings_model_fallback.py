@@ -7,13 +7,11 @@ an in-memory EDGAR (tests/sec_fakes.py) and a fake chat model at the
 `create_llm` boundary that records which model id each analysis ran on.
 """
 
-import asyncio
 import json
 
 import pytest
 from fastapi.testclient import TestClient
 
-import api.db as db_module
 from agents.model_registry import get_all_models, get_model
 from api.dependencies import PROVIDER_ENV_VARS
 from api.main import app
@@ -53,16 +51,12 @@ BYOK_PROVIDER = next(p for p in PROVIDER_ENV_VARS if p != OPERATOR_PROVIDER)
 
 
 @pytest.fixture
-def filings_env(tmp_path, monkeypatch):
+def filings_env(temp_db, monkeypatch):
     """Temp DB + fake EDGAR + a recording fake LLM. Yields the list of
     `(model_id, api_key)` pairs `create_llm` was called with."""
     clear_operator_keys(monkeypatch)
     monkeypatch.delenv("DEFAULT_MODEL_ID", raising=False)
     monkeypatch.delenv("FILING_FRESHNESS_TTL_SECONDS", raising=False)
-
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "filings.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    asyncio.run(db_module.init_db())
 
     edgar = FakeEdgar()
     edgar.publish(tenk("0000320193-25-000101", "2025-11-01", TENK_RISK))
@@ -78,8 +72,7 @@ def filings_env(tmp_path, monkeypatch):
         return llm
 
     monkeypatch.setattr("agents.llm_factory.create_llm", fake_create_llm)
-    yield used
-    asyncio.run(db_module.close_db())
+    return used
 
 
 @pytest.fixture

@@ -201,21 +201,6 @@ class _FakeAgent:
         return _gen()
 
 
-@pytest.fixture
-def temp_db(tmp_path, monkeypatch):
-    """Point api.db at a throwaway SQLite file with the schema initialised, so a
-    full WS exchange can run and the test can count persisted rows directly."""
-    import api.db as db_module
-    db_path = tmp_path / "chat.db"
-    monkeypatch.setattr(db_module, "DB_PATH", db_path)
-    monkeypatch.setattr(db_module, "_db", None)
-    # asyncio.run owns its loop: get_event_loop() here picks up whatever loop
-    # the previous test left behind, which may be closed.
-    asyncio.run(db_module.init_db())
-    yield db_path
-    asyncio.run(db_module.close_db())
-
-
 def _patch_agent(monkeypatch):
     """Replace LLM + agent construction so no real model is created."""
     monkeypatch.setattr(chat, "create_llm_pair", lambda *a, **k: (MagicMock(), MagicMock()))
