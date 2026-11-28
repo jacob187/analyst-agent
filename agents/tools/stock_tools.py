@@ -31,13 +31,24 @@ def _tool_stock_price_history(ticker: str, period: str = "1mo") -> str:
             date_str = date.strftime("%Y-%m-%d") if hasattr(date, 'strftime') else str(date)[:10]
             lines.append(f"{date_str}: Open ${row['Open']:.2f}, Close ${row['Close']:.2f}, High ${row['High']:.2f}, Low ${row['Low']:.2f}")
 
-        # Add summary
-        if len(hist) >= 2:
-            start_price = hist.iloc[0]['Close']
-            end_price = hist.iloc[-1]['Close']
-            change = ((end_price - start_price) / start_price) * 100
-            lines.append("-" * 50)
-            lines.append(f"Period change: {change:+.2f}%")
+        # Summary. Name each window: the change over the whole fetched period
+        # differs from the change over the rows listed above, and an unlabeled
+        # "period change" reads as contradicting them.
+        def _day(d):
+            return d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)[:10]
+
+        def _change(frame) -> str:
+            start, end = frame.iloc[0]["Close"], frame.iloc[-1]["Close"]
+            return (
+                f"{(end - start) / start * 100:+.2f}% "
+                f"({_day(frame.index[0])} close ${start:.2f} -> {_day(frame.index[-1])} close ${end:.2f})"
+            )
+
+        lines.append("-" * 50)
+        if len(recent) >= 2:
+            lines.append(f"Change over the {len(recent)} days listed: {_change(recent)}")
+        if len(hist) > len(recent):
+            lines.append(f"Change over the full {period} period: {_change(hist)}")
 
         return "\n".join(lines)
     except Exception as e:
@@ -166,7 +177,9 @@ def _tool_stock_info(ticker: str) -> str:
                 elif field in ["volume", "averageVolume"]:
                     value = f"{value:,.0f}"
                 elif field == "dividendYield":
-                    value = f"{value*100:.2f}%"
+                    # yfinance reports this already in percent (0.61 == 0.61%),
+                    # the same value the company profile shows.
+                    value = f"{value:.2f}%"
                 elif isinstance(value, float):
                     value = f"${value:.2f}" if "Price" in label or "High" in label or "Low" in label or "Close" in label else f"{value:.2f}"
                 lines.append(f"{label}: {value}")
