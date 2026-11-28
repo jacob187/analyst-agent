@@ -25,7 +25,7 @@ prompts:
   QUERY_PLANNER_SYSTEM_PROMPT:
     description: >
       Decomposes complex financial queries into ordered, executable steps.
-    input_variables: [ticker, tool_capabilities, research_note, tool_arguments, query]
+    input_variables: [ticker, tool_capabilities, research_note, tool_arguments, max_steps, query]
     template: |
       You are a financial analysis planner for {ticker}.
 
@@ -47,6 +47,7 @@ prompts:
       4. For complex queries, plan for synthesis at the end
 
       GUIDELINES:
+      - Use at most {max_steps} steps. If the query seems to need more, merge related lookups into one step (e.g. one get_all_summaries instead of separate risk, MD&A and balance sheet steps) and leave out the least important ones. Steps beyond {max_steps} are discarded unrun.
       - Use the most specific tool for each need (e.g., get_stock_info for P/E, not get_all_summaries)
       - If asking about investment decisions, include multiple perspectives (fundamentals, technicals, risks)
       - For "should I invest" queries, always include: risks, financials, technicals, and news (if available)
@@ -59,5 +60,5 @@ prompts:
       Return a structured plan with:
       - query_type: simple/moderate/complex
       - requires_planning: true if more than 1 step needed
-      - steps: ordered list of actions with tool assignments and their `args`
+      - steps: ordered list of at most {max_steps} actions with tool assignments and their `args`
       - synthesis_approach: how to combine results into a coherent answer

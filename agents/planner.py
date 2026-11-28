@@ -1,8 +1,9 @@
 """Query planner for decomposing complex financial analysis queries into executable steps."""
 
+import logging
 import os
 from typing import Dict, List, Literal, Optional, Sequence
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
@@ -13,6 +14,8 @@ from agents.prompts import (
     QUERY_CLASSIFIER_PROMPT,
     TOOL_CAPABILITIES,
 )
+
+logger = logging.getLogger(__name__)
 
 # Hard caps on planner output. Prevent a single adversarial WS chat query from
 # producing an unbounded plan that fans out unlimited LLM-tool calls (the
@@ -86,16 +89,38 @@ class QueryPlan(BaseModel):
     requires_planning: bool = Field(
         description="Whether this query needs multi-step planning"
     )
+    # The cap is advertised in the schema but enforced by trimming, not by
+    # validation: Claude's native JSON-schema mode can't enforce maxItems (it
+    # moves it into the description), and rejecting an over-long plan failed
+    # the whole query.
     steps: List[AnalysisStep] = Field(
         default_factory=list,
         description="Ordered steps to execute",
-        max_length=MAX_PLAN_STEPS,
+        json_schema_extra={"maxItems": MAX_PLAN_STEPS},
     )
     synthesis_approach: str = Field(
         default="",
         description="How to combine results from multiple steps",
         max_length=2000,
     )
+
+    @field_validator("steps")
+    @classmethod
+    def _trim_to_max_steps(cls, steps: List[AnalysisStep]) -> List[AnalysisStep]:
+        """Keep the first MAX_PLAN_STEPS steps and drop dependencies on the rest."""
+        if len(steps) <= MAX_PLAN_STEPS:
+            return steps
+        kept = steps[:MAX_PLAN_STEPS]
+        dropped_ids = {s.id for s in steps[MAX_PLAN_STEPS:]} - {s.id for s in kept}
+        logger.warning(
+            "Planner returned %d steps; keeping the first %d (MAX_PLAN_STEPS)",
+            len(steps),
+            MAX_PLAN_STEPS,
+        )
+        return [
+            s.model_copy(update={"depends_on": [d for d in s.depends_on if d not in dropped_ids]})
+            for s in kept
+        ]
 
 
 NO_TOOL_ARGUMENTS = "None of the available tools take arguments; leave every step's args empty."
@@ -178,6 +203,7 @@ class QueryPlanner:
             tool_capabilities=TOOL_CAPABILITIES,
             research_note=research_note,
             tool_arguments=self.tool_arguments,
+            max_steps=MAX_PLAN_STEPS,
             query=query,
         )
 

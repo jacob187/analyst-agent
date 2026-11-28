@@ -17,13 +17,14 @@ import json
 import logging
 import os
 from typing import Dict, Any, TypedDict, Annotated, Optional, List, Literal, Generator, Union, Awaitable, Callable, AsyncIterator
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
+from pydantic import BaseModel, ValidationError
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import create_react_agent
 from langgraph.types import Send
-from pydantic import BaseModel
 
 from agents.llm_utils import extract_text, parse_llm_response
 from agents.prompts import (
@@ -334,16 +335,36 @@ def create_react_node(react_agent: Any):
     return react_node
 
 
+# Failures that cost only the plan: the query is still answerable on the ReAct
+# path. Budget and concurrency refusals are deliberately absent — retrying
+# them on another LLM path would bypass the refusal.
+_PLANNING_FAILURES = (LLMTimeoutError, OutputParserException, ValidationError)
+
+
 def create_planner_node(planner: QueryPlanner):
-    """Create node that generates an execution plan for complex queries."""
+    """Create node that generates an execution plan for complex queries.
+
+    If planning fails (unparseable or invalid plan, timeout, or no plan at
+    all), the query is downgraded to "simple" and `dispatch_steps` routes it
+    to the ReAct agent instead of failing the turn.
+    """
 
     async def planner_node(state: AnalysisState) -> AnalysisState:
         query = _get_latest_query(state["messages"])
 
-        plan = await _run_with_timeout(
-            asyncio.to_thread(planner.create_plan, query),
-            label="create_plan",
-        )
+        try:
+            plan = await _run_with_timeout(
+                asyncio.to_thread(planner.create_plan, query),
+                label="create_plan",
+            )
+            if plan is None:
+                logger.warning("Planner returned no plan, answering with the ReAct agent")
+        except _PLANNING_FAILURES as e:
+            logger.warning("Planning failed, answering with the ReAct agent: %s: %s", type(e).__name__, e)
+            plan = None
+
+        if plan is None:
+            state["query_complexity"] = "simple"
         state["plan"] = plan
         state["step_results"] = {}
 
@@ -449,12 +470,16 @@ def dispatch_steps(state: AnalysisState) -> Union[List[Send], List[str]]:
     single LangGraph superstep. The planner emits independent steps in
     practice; ordering is a follow-up if a real query surfaces it.
 
-    If the plan is missing or empty, route directly to the synthesizer so the
-    graph terminates cleanly instead of waiting for workers that never fire.
+    If planning failed, the planner node downgraded the query to "simple":
+    answer it with the ReAct agent. If the plan is otherwise missing or empty,
+    route directly to the synthesizer so the graph terminates cleanly instead
+    of waiting for workers that never fire.
 
     Each Send also carries the user's question, the worker's fallback search
     query for a step whose plan left `query` blank.
     """
+    if state.get("query_complexity") == "simple":
+        return ["react_agent"]
     plan = state.get("plan")
     if not plan or not plan.steps:
         return ["synthesizer"]
@@ -714,9 +739,10 @@ def create_planning_workflow(
     workflow.add_edge("react_agent", END)
     # Planner fans out one Send per plan step → worker (parallel within one
     # superstep). If the plan is empty, dispatch_steps routes straight to
-    # synthesizer instead, bypassing the reconciler.
+    # synthesizer instead, bypassing the reconciler; if planning failed, to
+    # the ReAct agent.
     workflow.add_conditional_edges(
-        "planner", dispatch_steps, ["worker", "synthesizer"]
+        "planner", dispatch_steps, ["worker", "synthesizer", "react_agent"]
     )
     # All workers join at the reconciler, then synthesize. The reconciler is
     # pure Python (no LLM) — it groups step_results by filing_ref and emits a

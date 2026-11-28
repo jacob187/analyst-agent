@@ -134,14 +134,16 @@ async def test_router_node_times_out(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_planner_node_times_out(monkeypatch):
+async def test_planner_node_timeout_falls_back_to_react(monkeypatch):
+    # A planner timeout costs the plan, not the query: the ReAct agent answers.
     monkeypatch.setattr(analyst_graph, "LLM_CALL_TIMEOUT", 0.05)
 
     planner_node = analyst_graph.create_planner_node(_FakePlanner(sleep_seconds=0.5))
     state = {"messages": [HumanMessage(content="hello")], "ticker": "AAPL"}
 
-    with pytest.raises(LLMTimeoutError):
-        await planner_node(state)
+    out = await planner_node(state)
+    assert out["plan"] is None
+    assert analyst_graph.dispatch_steps(out) == ["react_agent"]
 
 
 # ---------------------------------------------------------------------------
