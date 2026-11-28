@@ -5,17 +5,19 @@ Marker: eval_unit (no API keys, no network).
 Functions under test:
   - estimate_tokens(messages)          — pure function, deterministic
   - build_context_from_session(...)    — pure function, deterministic
-  - compress_history(...)              — async, LLM call mocked
+  - compress_history(...)              — async, fake chat model at the LLM boundary
 
-Why mock the LLM in compress_history?
+Why a fake chat model in compress_history?
   The function's job is to call the LLM, stitch the result into the right
-  structure, and persist the summary. We test the *orchestration logic*, not
-  the quality of the LLM output — that belongs in an eval test with a real key.
+  structure, and persist the summary (real temp SQLite). We test the
+  *orchestration logic*, not the quality of the LLM output — that belongs in an
+  eval test with a real key.
 """
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from langchain_core.language_models import FakeListChatModel
 from langchain_core.messages import HumanMessage, AIMessage
+from pydantic import Field
 
 from api.memory import (
     estimate_tokens,
@@ -210,58 +212,59 @@ def _make_history(n: int) -> list:
     ]
 
 
+class _RecordingChatModel(FakeListChatModel):
+    """Fake chat model that answers with a fixed summary and keeps each prompt it was sent."""
+
+    prompts: list[str] = Field(default_factory=list)
+
+    def _call(self, messages, *args, **kwargs):
+        self.prompts.append(str(messages[0].content))
+        return super()._call(messages, *args, **kwargs)
+
+
 @pytest.fixture
-def mock_llm():
-    """LLM whose ainvoke returns a fixed summary string."""
-    llm = AsyncMock()
-    response = MagicMock()
-    response.content = "Summarised: user asked about AAPL financials."
-    llm.ainvoke.return_value = response
-    return llm
+def llm():
+    """Chat model whose reply is a fixed summary string."""
+    return _RecordingChatModel(responses=["Summarised: user asked about AAPL financials."])
 
 
 @pytest.mark.eval_unit
 class TestCompressHistory:
-    async def test_returns_summary_plus_recent(self, mock_llm):
+    async def test_returns_summary_plus_recent(self, llm):
         history = _make_history(RECENT_MESSAGES_TO_KEEP + 4)
-        with patch("api.memory.update_session_summary"):
-            result = await compress_history("session-1", history, mock_llm)
+        result = await compress_history(None, history, llm)
 
         assert len(result) == RECENT_MESSAGES_TO_KEEP + 1
 
-    async def test_first_message_is_summary(self, mock_llm):
+    async def test_first_message_is_summary(self, llm):
         history = _make_history(RECENT_MESSAGES_TO_KEEP + 2)
-        with patch("api.memory.update_session_summary"):
-            result = await compress_history("session-1", history, mock_llm)
+        result = await compress_history(None, history, llm)
 
         assert result[0].content.startswith("[CONVERSATION SUMMARY]")
         assert "Summarised" in result[0].content
 
-    async def test_recent_messages_are_preserved_verbatim(self, mock_llm):
+    async def test_recent_messages_are_preserved_verbatim(self, llm):
         history = _make_history(RECENT_MESSAGES_TO_KEEP + 4)
-        with patch("api.memory.update_session_summary"):
-            result = await compress_history("session-1", history, mock_llm)
+        result = await compress_history(None, history, llm)
 
         # Tail of result (after the summary message) must match tail of input
         assert result[1:] == history[-RECENT_MESSAGES_TO_KEEP:]
 
-    async def test_llm_receives_transcript_of_old_messages(self, mock_llm):
+    async def test_llm_receives_transcript_of_old_messages(self, llm):
         """
         The messages that are NOT in the recent tail must appear in the
         prompt sent to the LLM.
         """
         history = _make_history(RECENT_MESSAGES_TO_KEEP + 2)
         old_messages = history[:-RECENT_MESSAGES_TO_KEEP]
-        with patch("api.memory.update_session_summary"):
-            await compress_history("session-1", history, mock_llm)
+        await compress_history(None, history, llm)
 
-        call_args = mock_llm.ainvoke.call_args[0][0]  # list[HumanMessage]
-        prompt_text = call_args[0].content
+        (prompt_text,) = llm.prompts
         # Each old message's content must appear in the summarisation prompt
         for msg in old_messages:
             assert str(msg.content) in prompt_text
 
-    async def test_nested_summary_is_collapsed(self, mock_llm):
+    async def test_nested_summary_is_collapsed(self, llm):
         """
         If the history already starts with a [CONVERSATION SUMMARY] message,
         it must be reformatted as 'PRIOR SUMMARY:' so we don't nest summaries.
@@ -270,31 +273,29 @@ class TestCompressHistory:
         recent = _make_history(RECENT_MESSAGES_TO_KEEP)
         history = [prior_summary] + recent
 
-        with patch("api.memory.update_session_summary"):
-            await compress_history("session-1", history, mock_llm)
+        await compress_history(None, history, llm)
 
-        prompt_text = mock_llm.ainvoke.call_args[0][0][0].content
+        (prompt_text,) = llm.prompts
         # Should NOT appear verbatim — must be reformatted
         assert "[CONVERSATION SUMMARY]" not in prompt_text
         assert "PRIOR SUMMARY:" in prompt_text
 
-    async def test_persists_summary_to_db(self, mock_llm, temp_db):
+    async def test_persists_summary_to_db(self, llm, temp_db):
         """The summary is written to the session row in the background."""
         import asyncio
         import api.db as db_module
 
         session_id = await db_module.create_session("AAPL", "user_memorytest")
         history = _make_history(RECENT_MESSAGES_TO_KEEP + 2)
-        await compress_history(session_id, history, mock_llm)
+        await compress_history(session_id, history, llm)
 
         await asyncio.gather(*db_module._background_writes)
         session = await db_module.get_session(session_id)
         assert session["summary"] == "Summarised: user asked about AAPL financials."
 
-    async def test_result_is_human_message_type(self, mock_llm):
+    async def test_result_is_human_message_type(self, llm):
         """The summary placeholder must be a HumanMessage so the LLM reads it as context."""
         history = _make_history(RECENT_MESSAGES_TO_KEEP + 2)
-        with patch("api.memory.update_session_summary"):
-            result = await compress_history("session-1", history, mock_llm)
+        result = await compress_history(None, history, llm)
 
         assert isinstance(result[0], HumanMessage)

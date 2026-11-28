@@ -63,17 +63,24 @@ class _Statement:
 class _Financials:
     """``TenK.financials`` / ``TenQ.financials``: XBRL statements."""
 
-    def __init__(self, balance_sheet: pd.DataFrame | None):
+    def __init__(
+        self,
+        balance_sheet: pd.DataFrame | None,
+        income_statement: pd.DataFrame | None = None,
+        cashflow_statement: pd.DataFrame | None = None,
+    ):
         self._balance = balance_sheet
+        self._income = income_statement
+        self._cashflow = cashflow_statement
 
     def balance_sheet(self):
         return _Statement(self._balance) if self._balance is not None else None
 
     def income_statement(self):
-        return None
+        return _Statement(self._income) if self._income is not None else None
 
     def cashflow_statement(self):
-        return None
+        return _Statement(self._cashflow) if self._cashflow is not None else None
 
 
 class FakeReport:
@@ -95,9 +102,15 @@ class FakeReport:
       first (edgartools finds no sections when the filing HTML didn't load).
     """
 
-    def __init__(self, sections: dict[str, str], balance_sheet: pd.DataFrame | None):
+    def __init__(
+        self,
+        sections: dict[str, str],
+        balance_sheet: pd.DataFrame | None,
+        income_statement: pd.DataFrame | None = None,
+        cashflow_statement: pd.DataFrame | None = None,
+    ):
         self._sections = sections
-        self.financials = _Financials(balance_sheet)
+        self.financials = _Financials(balance_sheet, income_statement, cashflow_statement)
         self._parsed: dict[str, str] | None = None
         self._count_lock = threading.Lock()
         self.parses = 0
@@ -215,8 +228,40 @@ def _balance_frame(total_assets: float) -> pd.DataFrame:
     )
 
 
-def tenk(accession: str, filed: str, risk: str, mda: str = "10-K MD&A text") -> FakeFiling:
-    report = FakeReport({"Item 1A": risk, "Item 7": mda}, _balance_frame(352e9))
+def _statement_frame(label: str, value: float) -> pd.DataFrame:
+    return pd.DataFrame({"2026-09-30": [value]}, index=[label])
+
+
+def tenk(
+    accession: str,
+    filed: str,
+    risk: str,
+    mda: str = "10-K MD&A text",
+    *,
+    conditional: bool = False,
+    omit: tuple[str, ...] = (),
+    balance_sheet: bool = True,
+    cashflow_statement: bool = True,
+) -> FakeFiling:
+    """A 10-K. ``conditional=True`` adds the sections some filers lack
+    (Item 1 / 1C / 3 / 7A) and XBRL income and cash-flow statements; ``omit``
+    names sections the filing lacks, ``cashflow_statement=False`` drops its
+    XBRL cash-flow statement."""
+    sections = {"Item 1A": risk, "Item 7": mda}
+    income = cashflow = None
+    if conditional:
+        sections.update({
+            "Item 1": "Item 1 business text",
+            "Item 1C": "Item 1C cybersecurity text",
+            "Item 3": "Item 3 legal text",
+            "Item 7A": "Item 7A market risk text",
+        })
+        income = _statement_frame("Revenue", 391_035)
+        cashflow = _statement_frame("Operating Cash Flow", 118_254) if cashflow_statement else None
+    for key in omit:
+        sections.pop(key)
+    balance = _balance_frame(352e9) if balance_sheet else None
+    report = FakeReport(sections, balance, income, cashflow)
     return FakeFiling("10-K", accession, date.fromisoformat(filed), report)
 
 
