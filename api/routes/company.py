@@ -515,17 +515,20 @@ def _plan_sections(filing_data: dict[str, Any]) -> list[dict[str, Any]]:
         # 20-F filers have none of these sections.
         keyless_10k = "risk_raw" not in tenk and form_meta.get("form_type") == "10-K"
 
+        def cache_only_10k(atype: str) -> dict[str, Any]:
+            return {"section": "tenk", "key": atype, "form": "10-K", **_keyed_by(form_meta, None), "atype": atype, "input": {}, "cache_only": True}
+
         for atype, raw_key in [("business", "business_raw"), ("cybersecurity", "cyber_raw"), ("legal", "legal_raw"), ("market_risk", "market_risk_raw")]:
             raw = tenk.get(raw_key)
             if raw and raw.get("found"):
                 plan.append({"section": "tenk", "key": atype, "form": "10-K", **_keyed_by(form_meta, section_meta(raw)), "atype": atype, "input": raw, "cache_only": False})
             elif keyless_10k:
-                plan.append({"section": "tenk", "key": atype, "form": "10-K", **_keyed_by(form_meta, None), "atype": atype, "input": {}, "cache_only": True})
+                plan.append(cache_only_10k(atype))
 
         for atype, raw_key in [("income_stmt", "income_stmt_raw"), ("cashflow", "cashflow_raw")]:
             if not tenk.get(raw_key):
                 if keyless_10k:
-                    plan.append({"section": "tenk", "key": atype, "form": "10-K", **_keyed_by(form_meta, None), "atype": atype, "input": {}, "cache_only": True})
+                    plan.append(cache_only_10k(atype))
                 continue
             tenk_meta = read_meta(tenk, raw_key)
             statement_input: dict[str, Any] = {"tenk": tenk[raw_key], "tenk_metadata": tenk_meta}
@@ -568,11 +571,7 @@ async def _reported_eightk_kind(
     kind = filing_data.get("eightk", {}).get("kind", "none")
     entry = next((p for p in plan if p["section"] == "eightk"), None)
     if entry is not None and entry["cache_only"]:
-        from api.db import get_filing_analysis
-        cached = await get_filing_analysis(
-            ticker, entry["form"], entry["accession"], entry["atype"],
-        )
-        if not cached:
+        if await get_or_analyze(ticker, _filing_ref(entry), entry["atype"]) is None:
             return "none"
     return kind
 

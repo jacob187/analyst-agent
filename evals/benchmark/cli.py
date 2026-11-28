@@ -164,6 +164,7 @@ def _cmd_judge(args: argparse.Namespace) -> int:
     from evals.benchmark.judge import build_judge_llm, check_comparable, judge_runs
     from evals.benchmark.pricing import cost_text, pricing_from_model, usage_text
     from evals.benchmark.runs import JUDGEMENT_FILE, load_run, write_model
+    from evals.benchmark.summary import judgement_counts
 
     prepare_environment()
     model = resolve_model(args.model)
@@ -181,14 +182,14 @@ def _cmd_judge(args: argparse.Namespace) -> int:
         )
     )
     write_model(args.out / JUDGEMENT_FILE, judgement)
-    judged = [q for q in judgement.questions if q.status == "judged"]
+    counts = judgement_counts(judgement, "a")
     tokens = usage_text(
         judgement.judge_input_tokens, judgement.judge_output_tokens, judgement.judge_calls_without_usage
     )
     print(
-        f"Judged {len(judged)}/{len(judgement.questions)} questions "
-        f"(A wins {sum(q.winner == 'a' for q in judged)}, B wins {sum(q.winner == 'b' for q in judged)}, "
-        f"ties {sum(q.winner == 'tie' for q in judged)}); seed {judgement.seed}. "
+        f"Judged {counts['judged']}/{len(judgement.questions)} questions "
+        f"(A wins {counts['wins']}, B wins {counts['losses']}, ties {counts['ties']}); "
+        f"seed {judgement.seed}. "
         f"Judge usage: {tokens}, cost {cost_text(judgement.judge_cost_usd)}. Wrote {args.out / JUDGEMENT_FILE}"
     )
     return 0
