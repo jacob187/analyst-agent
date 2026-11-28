@@ -506,7 +506,7 @@ def _trial_query(ws):
 
 def _enable_trial(monkeypatch):
     """Give the operator a key for the free-trial model's provider."""
-    set_operator_key(monkeypatch, get_free_tier_model())
+    set_operator_key(monkeypatch, _free_tier_model())
 
 
 class TestAnonFreeTrial:
@@ -898,7 +898,7 @@ class TestAnonFreeTrial:
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
             ws.send_text(json.dumps({
-                "type": "auth", **byok_auth_field(get_free_tier_model().provider),
+                "type": "auth", **byok_auth_field(_free_tier_model().provider),
             }))
             ok = _drain_until(ws, "auth_success")
             assert ok["free_trial"] is False
@@ -995,7 +995,7 @@ class TestAnonFreeTrial:
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
             ws.send_text(json.dumps({
-                "type": "auth", **byok_auth_field(get_free_tier_model().provider),
+                "type": "auth", **byok_auth_field(_free_tier_model().provider),
             }))
             ok = _drain_until(ws, "auth_success")
             assert ok["free_trial"] is False
@@ -1133,8 +1133,13 @@ class TestSignedInSearchMeter:
 
 # The free-trial model is operator_lendable by registry validation; the
 # non-lendable one comes from the `non_lendable` fixture (tests/conftest.py).
-_LENDABLE_MODEL = get_free_tier_model()
-_LENDABLE = _LENDABLE_MODEL.id
+# Resolved per test, so a registry with no free-tier model skips instead of
+# failing collection.
+def _free_tier_model():
+    model = get_free_tier_model()
+    if model is None:
+        pytest.skip("no free-tier model in the registry")
+    return model
 
 
 def _set_operator_keys(monkeypatch):
@@ -1178,10 +1183,10 @@ class TestOperatorKeyAllowlist:
         _patch_agent(monkeypatch)
         _set_operator_keys(monkeypatch)
         priv, _ = rsa_keypair
-        auth = {"type": "auth", "clerk_session_token": _make_token(priv), "model_id": _LENDABLE}
+        auth = {"type": "auth", "clerk_session_token": _make_token(priv), "model_id": _free_tier_model().id}
         ok = _first_frame(client, auth)
         assert ok["type"] == "auth_success"
-        assert ok["model_id"] == _LENDABLE
+        assert ok["model_id"] == _free_tier_model().id
 
     def test_signed_in_byok_key_runs_non_lendable_model(
         self, client, temp_db, clerk_env, rsa_keypair, monkeypatch, non_lendable
@@ -1291,10 +1296,10 @@ _SIGNED_IN = "user_percallbudget"
 class TestPerCallBudget:
     def test_operator_paid_query_charges_each_llm_call(self, client, temp_db, monkeypatch):
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             ws.send_text(json.dumps({"type": "query", "message": "what is 2 + 3?"}))
             assert _drain_until(ws, "response")["message"] == "The total is 5."
@@ -1304,11 +1309,11 @@ class TestPerCallBudget:
 
     def test_history_compression_call_is_charged(self, client, temp_db, monkeypatch):
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(chat, "get_token_threshold", lambda _model_id: 0)
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             ws.send_text(json.dumps({"type": "query", "message": "what is 2 + 3?"}))
             _drain_until(ws, "response")
@@ -1323,13 +1328,13 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
         for _ in range(3):
             asyncio.run(db_module.increment_llm_usage(_SIGNED_IN))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             err = _trial_query(ws)  # first response-or-error frame
             assert err["type"] == "error"
@@ -1342,13 +1347,13 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
         for _ in range(2):
             asyncio.run(db_module.increment_llm_usage(_SIGNED_IN))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             # Admitted at 2 of 3: the first LLM call (the tool call) spends the
             # last unit, the second is refused and the query ends with the
@@ -1368,13 +1373,13 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(chat, "get_token_threshold", lambda _model_id: 0)
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
         asyncio.run(db_module.increment_llm_usage(_SIGNED_IN))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             # 1 + 2 answering calls = 3: the summary call is refused, the
             # answer still stands and the connection isn't torn down.
@@ -1390,12 +1395,12 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 3)
         asyncio.run(db_module.increment_llm_usage(llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY, 3))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             err = _trial_query(ws)
             assert err["type"] == "error"
@@ -1408,15 +1413,15 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
-        units = llm_concurrency.call_units(_LENDABLE)
+        set_operator_key(monkeypatch, _free_tier_model())
+        units = llm_concurrency.call_units(_free_tier_model().id)
         monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 3 * units)
         # The whole (tiny) pool is this user's to spend, so it's the global cap that stops them.
         monkeypatch.setattr(llm_concurrency, "LLM_USER_GLOBAL_SHARE", 1.0)
         asyncio.run(db_module.increment_llm_usage(llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY, 2 * units))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             # The first call spends the last global units; the second is
             # refused with the global message though this user made one call.
@@ -1428,12 +1433,12 @@ class TestPerCallBudget:
 
     def test_byok_query_charges_nothing(self, client, temp_db, monkeypatch):
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
             ws.send_text(json.dumps({
-                "type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE,
-                **byok_auth_field(_LENDABLE_MODEL.provider, "their-key"),
+                "type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id,
+                **byok_auth_field(_free_tier_model().provider, "their-key"),
             }))
             _drain_until(ws, "auth_success")
             ws.send_text(json.dumps({"type": "query", "message": "what is 2 + 3?"}))
@@ -1480,12 +1485,12 @@ class TestQueryLog:
         self, client, temp_db, monkeypatch, caplog
     ):
         _patch_agent(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
 
         with caplog.at_level(logging.INFO, logger="api.routes.chat"):
             with client.websocket_connect("/ws/chat/AAPL") as ws:
                 ws.send_text(json.dumps(
-                    {"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}
+                    {"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}
                 ))
                 ok = _drain_until(ws, "auth_success")
                 ws.send_text(json.dumps({"type": "query", "message": "hi"}))
@@ -1493,7 +1498,7 @@ class TestQueryLog:
 
         [record] = _query_logs(caplog)
         message = record.getMessage()
-        assert f"model={_LENDABLE}" in message
+        assert f"model={_free_tier_model().id}" in message
         assert "billing=operator" in message
         assert f"session={ok['session_id']}" in message
         assert _SIGNED_IN not in message
