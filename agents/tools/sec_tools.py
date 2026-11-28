@@ -32,9 +32,7 @@ def _dump_analysis_json(result: Any) -> str:
     ``default=str`` handles non-serializable types (numpy scalars, datetimes)
     that may slip through ``model_dump()``.
     """
-    if isinstance(result, dict):
-        return json.dumps(result, indent=2, default=str)
-    return json.dumps({"value": str(result)}, indent=2)
+    return json.dumps(result, indent=2, default=str)
 
 
 def _is_substantive(text: str) -> bool:
@@ -50,12 +48,11 @@ def _is_substantive(text: str) -> bool:
     return bool(lower) and (len(lower) >= 500 or not any(phrase in lower for phrase in boilerplate_phrases))
 
 
-def _best_form(fetch_fn, try_10q: bool = True) -> tuple[str, Dict[str, Any]]:
+def _best_form(fetch_fn) -> tuple[str, Dict[str, Any]]:
     """``(form, section)``: the 10-Q section when substantive, else the 10-K's."""
-    if try_10q:
-        result = fetch_fn("10-Q")
-        if result.get("found") and _is_substantive(result.get("text", "")):
-            return "10-Q", result
+    result = fetch_fn("10-Q")
+    if result.get("found") and _is_substantive(result.get("text", "")):
+        return "10-Q", result
     return "10-K", fetch_fn("10-K")
 
 

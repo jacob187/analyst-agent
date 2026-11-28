@@ -6,6 +6,7 @@ OpenInference spans.
 """
 
 import json
+import os
 
 import pytest
 
@@ -110,7 +111,6 @@ class TestRun:
         assert meta.tavily_enabled is True
         assert meta.pricing == pricing_from_model(model)
         assert meta.git_sha and meta.date and meta.finished_at and meta.run_id
-        assert meta.notes  # the shared-cache caveat is recorded
 
         q1 = run.questions["q1"]
         assert (q1.status, q1.answer) == ("ok", "Answer about AAPL.")
@@ -233,29 +233,29 @@ class TestPreflight:
         assert get_builder("current") is architectures.build_current
 
 
-class TestPrepareEnvironment:
-    def test_the_sec_identity_is_set_by_the_apps_own_startup_function(self, monkeypatch):
-        import api.main
+@pytest.fixture
+def no_dotenv(monkeypatch):
+    """Keep ``prepare_environment`` from reloading the project ``.env`` (which would
+    restore keys a test removed), and restore the identity it sets in the environment."""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)
+    monkeypatch.delenv("EDGAR_IDENTITY", raising=False)
 
-        calls = []
-        monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)  # no .env reload
-        monkeypatch.setattr(api.main, "set_sec_identity", lambda: calls.append("set"))
+
+class TestPrepareEnvironment:
+    def test_the_sec_identity_is_set_by_the_apps_own_startup_function(self, no_dotenv, monkeypatch):
+        monkeypatch.setenv("SEC_HEADER", "Benchmark Tests tests@example.com")
         prepare_environment()
-        assert calls == ["set"]
+        assert os.environ["EDGAR_IDENTITY"] == "Benchmark Tests tests@example.com"
 
 
 class TestCliErrors:
-    def test_unknown_model_exits_2_with_a_clear_message(self, tmp_path, capsys, monkeypatch):
-        monkeypatch.setattr("evals.benchmark.cli.prepare_environment", lambda: None)  # no .env reload
+    def test_unknown_model_exits_2_with_a_clear_message(self, tmp_path, capsys, no_dotenv):
         code = main(["run", "--graph", "current", "--model", "no-such-model", "--out", str(tmp_path / "r")])
         assert code == 2
         assert "Unknown model 'no-such-model'" in capsys.readouterr().err
         assert not (tmp_path / "r").exists()
 
-    def test_missing_key_exits_2_before_running_anything(self, tmp_path, capsys, monkeypatch):
-        # prepare_environment() would reload the project .env and restore the key
-        # (and a real `current` run would follow), so it is neutralised here.
-        monkeypatch.setattr("evals.benchmark.cli.prepare_environment", lambda: None)
+    def test_missing_key_exits_2_before_running_anything(self, tmp_path, capsys, no_dotenv, monkeypatch):
         monkeypatch.delenv(provider_env_var(resolve_model(None)), raising=False)
         code = main(["run", "--graph", "current", "--out", str(tmp_path / "r")])
         assert code == 2

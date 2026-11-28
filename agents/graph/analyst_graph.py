@@ -30,7 +30,6 @@ from agents.llm_utils import extract_text, parse_llm_response
 from agents.prompts import (
     SEC_AGENT_SYSTEM_PROMPT,
     SYNTHESIS_SYSTEM_PROMPT,
-    STEP_EXECUTOR_PROMPT,
 )
 from agents.planner import (
     QueryPlanner,

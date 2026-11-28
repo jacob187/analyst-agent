@@ -15,7 +15,6 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import AsyncIterator, Iterator
 
-DB_ISOLATED = "isolated"
 _DB_FILE = "benchmark.db"
 # The SDK logs "String attribute value exceeds max length ..., truncating." from here.
 _OTEL_ATTRIBUTES_LOGGER = "opentelemetry.attributes"

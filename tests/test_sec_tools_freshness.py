@@ -101,7 +101,7 @@ async def _ref_then_concurrent_refresh(edgar, monkeypatch) -> None:
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
     assert (await latest_filing(TICKER, "10-K")).accession == K1
     edgar.publish(tenk(K2, "2026-11-01", K2_RISK))
-    await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filing, "10-K")
+    await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filings, ("10-K",))
 
 
 async def test_section_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, monkeypatch):
@@ -133,7 +133,7 @@ async def test_10q_balance_sheet_analysis_is_keyed_by_the_filing_read(fresh_db, 
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
     assert (await latest_filing(TICKER, "10-Q")).accession == Q1
     edgar.publish(tenq(Q2, "2026-05-01", TENQ_RISK))
-    await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filing, "10-Q")
+    await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filings, ("10-Q",))
 
     out = json.loads(await _ask(llm, "get_balance_sheet_summary"))
 
@@ -146,7 +146,7 @@ async def test_8k_analysis_is_keyed_by_the_filing_read(fresh_db, edgar, llm, mon
     monkeypatch.setenv("FILING_FRESHNESS_TTL_SECONDS", "3600")
     assert (await latest_filing(TICKER, "8-K")).accession == E1
     edgar.publish(eightk(E2, "2026-11-10", earnings=False, item_text="CEO resigned."))
-    await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filing, "8-K")
+    await asyncio.to_thread(get_retriever(TICKER).refresh_latest_filings, ("8-K",))
 
     out = json.loads(await _ask(llm, "analyze_latest_8k"))
 
@@ -167,7 +167,7 @@ async def test_8k_input_and_key_come_from_one_filing(fresh_db, edgar, llm, newer
 
     def concurrent_refresh():
         edgar.publish(newer)
-        get_retriever(TICKER).refresh_latest_filing("8-K")
+        get_retriever(TICKER).refresh_latest_filings(("8-K",))
 
     edgar.filings["8-K"][-1].report.after_overview = concurrent_refresh
 

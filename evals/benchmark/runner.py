@@ -22,7 +22,7 @@ from evals.benchmark.common import (
     scrub_secrets,
     utc_now,
 )
-from evals.benchmark.isolation import DB_ISOLATED, isolated_db
+from evals.benchmark.isolation import isolated_db
 from evals.benchmark.metrics import ROOT_SPAN_NAME, SPAN_ATTRIBUTE_CAP, SpanMetrics, extract_metrics
 from evals.benchmark.pricing import pricing_from_model
 from evals.benchmark.questions import Question, question_set_hash
@@ -31,20 +31,6 @@ from evals.benchmark.schemas import QuestionResult, RunMeta
 from agents.model_registry import ModelDef
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-
-_RUN_NOTES = [
-    "Questions run sequentially in one process against a fresh temporary SQLite database "
-    "created for this run, and the agent's process-wide caches are cleared when the run starts "
-    "(SEC filing retrievers and latest-filing lookups, Tavily research results, Yahoo Finance "
-    "retrievers). Within the run those caches and the database fill up, so later questions on "
-    "the same filing can be cheaper and faster than the first; none of them is reused by the "
-    "next run. Caches inside libraries (e.g. edgartools) are not controlled.",
-    "Token counts come from LLM spans; calls whose span has no usage are counted in "
-    "llm_calls_without_usage and make that question's cost unknown.",
-    "Each question records its tool calls' inputs and outputs as judge evidence (outermost tool "
-    "spans only), bounded per output and per question; "
-    "evidence_truncated marks questions where anything was cut.",
-]
 
 
 def preflight(graph: str, model_id: str | None) -> ModelDef:
@@ -118,21 +104,16 @@ async def run_question(builder: Builder, question: Question, model_id: str, time
         question=question.question,
         status="failed" if failure else "ok",
         answer=None if failure else answer,
-        llm_calls=metrics.llm_calls,
-        input_tokens=metrics.input_tokens,
-        output_tokens=metrics.output_tokens,
-        total_tokens=metrics.total_tokens,
-        llm_calls_without_usage=metrics.llm_calls_without_usage,
-        spans_outside_root_trace=metrics.spans_outside_root_trace,
-        latency_s=round(metrics.latency_s, 3),
-        llm_time_s=round(metrics.llm_time_s, 3),
-        tool_calls=metrics.tool_calls,
-        errors=errors,
-        evidence=[
-            e.model_copy(update={"input": scrub_secrets(e.input), "output": scrub_secrets(e.output)})
-            for e in metrics.evidence
-        ],
-        evidence_truncated=metrics.evidence_truncated,
+        **{
+            **metrics.model_dump(),
+            "latency_s": round(metrics.latency_s, 3),
+            "llm_time_s": round(metrics.llm_time_s, 3),
+            "errors": errors,
+            "evidence": [
+                e.model_copy(update={"input": scrub_secrets(e.input), "output": scrub_secrets(e.output)})
+                for e in metrics.evidence
+            ],
+        },
     )
 
 
@@ -179,8 +160,6 @@ async def run_benchmark(
             question_ids=[q.id for q in selected],
             tavily_enabled=bool((os.getenv("TAVILY_API_KEY") or "").strip()),
             pricing=pricing_from_model(model),
-            db=DB_ISOLATED,
-            notes=list(_RUN_NOTES),
         )
         write_model(out_dir / RUN_FILE, meta)
 

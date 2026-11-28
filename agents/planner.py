@@ -210,22 +210,6 @@ class QueryPlanner:
         plan = self.plan_llm.invoke(prompt)
         return plan
 
-    def should_plan(self, query: str) -> tuple[bool, QueryClassification]:
-        """
-        Determine if a query needs multi-step planning.
-
-        Returns (should_plan, classification).
-        """
-        classification = self.classify_query(query)
-
-        # Simple queries with 1 tool don't need planning
-        should_plan = (
-            classification.complexity != "simple"
-            or classification.estimated_tools > 1
-        )
-
-        return should_plan, classification
-
 
 def create_planner(
     llm: BaseChatModel,
