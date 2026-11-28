@@ -41,6 +41,9 @@ const DEMO_PROMPTS = [
   },
 ];
 
+// Within this many px of the bottom counts as "reading the latest text".
+const STICK_TO_BOTTOM_PX = 80;
+
 interface ChatWindowProps {
   ticker: string;
   keys: ApiKeys;
@@ -56,7 +59,9 @@ export function ChatWindow({
   usingOwnKey = false,
 }: ChatWindowProps) {
   const [input, setInput] = useState("");
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRootRef = useRef<HTMLDivElement>(null);
+  // Whether the user is parked at the bottom; only then do new tokens follow.
+  const stickToBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -77,13 +82,38 @@ export function ChatWindow({
   const usage = useUsage(completedAnswers, !usingOwnKey);
   const usageNotice = usage ? describeUsage(usage) : null;
 
+  // Radix doesn't expose the viewport ref; find it from the root. Scrolling the
+  // viewport directly (not scrollIntoView) keeps the page itself still.
+  function getViewport(): HTMLElement | null {
+    return (
+      scrollRootRef.current?.querySelector<HTMLElement>(
+        "[data-radix-scroll-area-viewport]"
+      ) ?? null
+    );
+  }
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const viewport = getViewport();
+    if (!viewport) return;
+    const onScroll = () => {
+      stickToBottomRef.current =
+        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <
+        STICK_TO_BOTTOM_PX;
+    };
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    return () => viewport.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const viewport = getViewport();
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
   }, [messages]);
 
   function handleSend() {
     const text = input.trim();
     if (!text || status !== "connected") return;
+    stickToBottomRef.current = true;
     sendMessage(text);
     setInput("");
   }
@@ -146,7 +176,7 @@ export function ChatWindow({
       )}
 
       {/* Messages */}
-      <ScrollArea className="flex-1 p-4">
+      <ScrollArea ref={scrollRootRef} className="flex-1 p-4">
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center py-12 text-center">
             <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-primary/10">
@@ -174,7 +204,6 @@ export function ChatWindow({
             {messages.map((msg) => (
               <ChatMessage key={msg.id} message={msg} />
             ))}
-            <div ref={bottomRef} />
           </div>
         )}
       </ScrollArea>
