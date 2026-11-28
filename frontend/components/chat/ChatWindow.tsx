@@ -98,12 +98,13 @@ export function ChatWindow({
   const statusColor = {
     connecting: "text-yellow-500",
     connected: "text-primary",
+    reconnecting: "text-yellow-500",
     disconnected: "text-muted-foreground",
     error: "text-destructive",
   }[status];
 
   const StatusIcon =
-    status === "connecting" ? Loader2 : status === "connected" ? Wifi : WifiOff;
+    status === "connecting" || status === "reconnecting" ? Loader2 : status === "connected" ? Wifi : WifiOff;
 
   return (
     <div className="flex h-full flex-col rounded-xl border border-border/60 bg-card overflow-hidden">
@@ -115,9 +116,15 @@ export function ChatWindow({
         </div>
         <div className={cn("flex items-center gap-1.5 text-xs", statusColor)}>
           <StatusIcon
-            className={cn("h-3.5 w-3.5", status === "connecting" && "animate-spin")}
+            className={cn(
+              "h-3.5 w-3.5",
+              (status === "connecting" || status === "reconnecting") &&
+                "animate-spin"
+            )}
           />
-          <span className="capitalize">{status}</span>
+          <span className="capitalize">
+            {status === "reconnecting" ? "Reconnecting…" : status}
+          </span>
         </div>
       </div>
 
@@ -185,6 +192,8 @@ export function ChatWindow({
                 ? "Ask about this company…"
                 : status === "connecting"
                 ? "Connecting…"
+                : status === "reconnecting"
+                ? "Reconnecting…"
                 : "Disconnected"
             }
             disabled={status !== "connected"}

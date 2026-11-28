@@ -6,17 +6,30 @@ import { api, getClerkIdentity } from "@/lib/api";
 import { useAuthReady } from "@/hooks/useAuthReady";
 import type { ApiKeys, StreamingMessage, WsMessage } from "@/types";
 
-export type WsStatus = "connecting" | "connected" | "disconnected" | "error";
+export type WsStatus =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "error";
 
-const RECONNECT_BASE_MS = 1000;
+// Reconnect policy: exponential backoff 1s, 2s, 4s ... capped at 30s, with
+// jitter so tabs don't retry in lockstep after a server restart. Bounded at
+// MAX_RECONNECT_ATTEMPTS (~2.5 min total) so a dead backend isn't polled
+// forever; the tab becoming visible or the browser coming back online restarts
+// the cycle, and retries are held while the tab is hidden.
+const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
-const CONNECTION_LOST_NOTE = "Connection lost — reconnecting…";
+const MAX_RECONNECT_ATTEMPTS = 10;
 
-/** Exponential backoff (1s, 2s, 4s … capped at 30s) with equal jitter. */
-export function reconnectDelay(attempt: number, random = Math.random): number {
-  const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt);
-  return ceiling / 2 + random() * (ceiling / 2);
-}
+// Close codes the backend (api/routes/chat.py) uses on purpose: 1000 = it sent
+// an error frame and closed (bad ticker, auth, missing key, trial capacity,
+// invalid session, agent init), 1001 = idle-session reaper, 1008 = policy
+// (auth timeout/oversize/invalid frame, identity rejected, slow consumer).
+// Retrying any of these would just repeat the refusal or defeat the reaper.
+// Everything else (1006 network drop, 1011/1012/1013 server restart/overload)
+// is treated as transient.
+const NO_RECONNECT_CODES = new Set([1000, 1001, 1008]);
 
 interface UseWebSocketOptions {
   ticker: string;
@@ -52,12 +65,16 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
   // runs updaters lazily, so a ref mutated or read there can be stale by the
   // time it runs — which split one reply across two bubbles.
   const streamingIdRef = useRef<string | null>(null);
-  // Reconnect bookkeeping: pending retry timer and consecutive failed attempts.
+  // Reconnect bookkeeping. `resumeSessionRef` is the server session id from the
+  // last auth_success on this effect's lifetime, so a reconnect resumes it even
+  // when the session id wasn't passed in as a prop (a brand-new session).
+  const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const attemptRef = useRef(0);
-  // Server session the transcript on screen belongs to, so a reconnect resumes
-  // it instead of starting an empty one.
-  const activeSessionRef = useRef<{ ticker: string; id: string } | null>(null);
+  const resumeSessionRef = useRef<string | null>(null);
+  // Set when the server refused this chat on purpose; tab focus / `online`
+  // must not keep re-opening a socket it will refuse again.
+  const terminalCloseRef = useRef(false);
+  const connectRef = useRef<() => void>(() => {});
 
   // ── Refs for unstable values ────────────────────────────────────────────────
   // Reading from refs inside connect() means we never need them as deps,
@@ -66,8 +83,6 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
   // passive effects below, so connect() still sees the current values.
   const keysRef = useRef(keys);
   const sessionIdRef = useRef(sessionId);
-  // connect() schedules its own retries through this ref.
-  const connectRef = useRef<() => void>(() => {});
   useLayoutEffect(() => {
     keysRef.current = keys;
     sessionIdRef.current = sessionId;
@@ -80,12 +95,12 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
       setStatus("connecting");
       return;
     }
-    // Any connect supersedes a pending retry.
+    const existing = wsRef.current?.readyState;
+    if (existing === WebSocket.OPEN || existing === WebSocket.CONNECTING) return;
     if (reconnectTimerRef.current !== null) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
-    if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
     const identity = userId ?? null;
     if (identityRef.current !== undefined && identityRef.current !== identity) {
@@ -93,18 +108,17 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
       // never complete and its transcript isn't the new session's history.
       streamingIdRef.current = null;
       dropSessionIdRef.current = true;
-      activeSessionRef.current = null;
       setMessages([]);
       setActiveSessionId(null);
     }
     identityRef.current = identity;
 
-    setStatus("connecting");
+    setStatus(reconnectAttemptRef.current > 0 ? "reconnecting" : "connecting");
     const ws = new WebSocket(`${WS_BASE}/ws/chat/${ticker}`);
     wsRef.current = ws;
-    // Per-socket: the server accepted the auth frame, and it rejected this
-    // connection with an error frame before that (retrying can't help).
-    let authenticated = false;
+    // Per-socket: an error frame before auth_success means the server refused
+    // us on purpose, whatever close code the proxy ends up reporting.
+    let authed = false;
     let rejected = false;
 
     ws.onopen = async () => {
@@ -125,12 +139,10 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
           anthropic_api_key: k.anthropic_api_key || undefined,
           tavily_api_key: k.tavily_api_key || undefined,
           model_id: k.model_id || undefined,
-          // The session this identity already holds wins; the prop was
-          // resolved for the previous identity once it changes.
+          // A reconnect resumes the session this socket's predecessor was
+          // given, even after the prop's id was dropped for an identity change.
           session_id:
-            (activeSessionRef.current?.ticker === ticker
-              ? activeSessionRef.current.id
-              : undefined) ||
+            resumeSessionRef.current ||
             (dropSessionIdRef.current ? undefined : sessionIdRef.current) ||
             undefined,
         })
@@ -148,14 +160,14 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
 
       switch (data.type) {
         case "auth_success":
-          authenticated = true;
-          attemptRef.current = 0; // a connection the server accepted: reset backoff
+          authed = true;
+          reconnectAttemptRef.current = 0;
           setStatus("connected");
           setFreeTrial(
             data.free_trial ? { queries: data.free_trial_queries ?? 0 } : null
           );
           if (data.session_id) {
-            activeSessionRef.current = { ticker, id: data.session_id };
+            resumeSessionRef.current = data.session_id;
             setActiveSessionId(data.session_id);
             // If resuming, fetch and display prior messages
             if (data.resumed) {
@@ -304,10 +316,10 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
         }
 
         case "error": {
+          if (!authed) rejected = true;
+          else setCompletedAnswers((n) => n + 1);
           const id = streamingIdRef.current;
           streamingIdRef.current = null;
-          if (!authenticated) rejected = true;
-          else setCompletedAnswers((n) => n + 1);
           const errorText = `Error: ${data.message ?? "Unknown error"}`;
           if (id === null) {
             setMessages((prev) => [
@@ -347,45 +359,50 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
       // A superseded socket (ticker/identity change) closes after its
       // replacement is already open; don't clobber the new socket's state.
       if (wsRef.current !== ws) return;
-      setStatus("disconnected");
-
-      // The drop cut off a reply mid-stream: end that bubble with a note
-      // instead of leaving it spinning.
-      const id = streamingIdRef.current;
       streamingIdRef.current = null;
-      if (id !== null) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === id
+
+      if (rejected || NO_RECONNECT_CODES.has(event.code)) {
+        terminalCloseRef.current = true;
+        setStatus("disconnected");
+        return;
+      }
+
+      // Transient drop: close out any half-streamed bubble (the rest of that
+      // answer is lost) and retry with backoff.
+      setMessages((prev) =>
+        prev
+          .filter((m) => !(m.isStreaming && !m.content))
+          .map((m) =>
+            m.isStreaming
               ? {
                   ...m,
-                  content: m.content
-                    ? `${m.content}\n\n${CONNECTION_LOST_NOTE}`
-                    : CONNECTION_LOST_NOTE,
+                  content: `${m.content}\n\n_Connection lost: this answer was cut off._`,
                   isStreaming: false,
                   status: undefined,
                 }
               : m
           )
-        );
+      );
+      const attempt = reconnectAttemptRef.current;
+      if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+        reconnectAttemptRef.current = 0;
+        setStatus("disconnected");
+        return;
       }
-
-      // The server turned this connection away (error frame before auth, or a
-      // policy close): retrying would just repeat the refusal.
-      if (rejected || (!authenticated && event.code === 1008)) return;
-      // Hidden tabs resume from the visibilitychange handler instead.
-      if (document.hidden) return;
-
-      const delay = reconnectDelay(attemptRef.current);
-      attemptRef.current += 1;
+      reconnectAttemptRef.current = attempt + 1;
+      setStatus("reconnecting");
+      const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt);
+      const delay = ceiling / 2 + Math.random() * (ceiling / 2);
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
-        connectRef.current();
+        // Hidden tab: hold the retry; the visibility handler resumes it.
+        if (!document.hidden) connectRef.current();
       }, delay);
     };
 
     ws.onerror = () => {
-      if (wsRef.current === ws) setStatus("error");
+      // Mid-backoff failures stay "reconnecting"; onclose decides what's next.
+      if (wsRef.current === ws && reconnectAttemptRef.current === 0) setStatus("error");
     };
 
   }, [ticker, ready, userId]); // keys/sessionId read from refs at call time
@@ -399,12 +416,11 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     connect();
 
-    // Resume at once when the tab is shown again or the network returns,
-    // skipping any backoff wait.
+    // Tab back in view or network back: restart the backoff cycle at once.
     const resume = () => {
-      if (document.hidden) return;
-      const state = wsRef.current?.readyState;
-      if (state === WebSocket.OPEN || state === WebSocket.CONNECTING) return;
+      if (document.hidden || terminalCloseRef.current) return;
+      if (wsRef.current?.readyState === WebSocket.OPEN) return;
+      reconnectAttemptRef.current = 0;
       connect();
     };
 
@@ -413,16 +429,18 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
     return () => {
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("online", resume);
-      // Intentional close (unmount, ticker or identity change): no retry.
+      // Intentional close (unmount, ticker/identity change): cancel any pending
+      // retry and detach the socket so its onclose is treated as superseded.
       if (reconnectTimerRef.current !== null) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
       }
+      reconnectAttemptRef.current = 0;
+      resumeSessionRef.current = null;
+      terminalCloseRef.current = false;
       const ws = wsRef.current;
-      if (ws) {
-        ws.onclose = null;
-        ws.close();
-      }
+      wsRef.current = null;
+      ws?.close();
     };
   }, [connect]);
 
