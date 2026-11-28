@@ -255,8 +255,9 @@ def _create_tools(
 def _build_tools_dict(tools: List[Any]) -> Dict[str, Any]:
     """Convert tools list to name->Tool dict for traced execution.
 
-    Mapping to the Tool object (not ``tool.func``) lets the executor call
-    ``tool.invoke()`` later, which propagates LangChain's tracing contextvars.
+    Mapping to the Tool object (not ``tool.func``) lets the worker call
+    ``await tool.ainvoke(...)`` with the step's planned arguments (see
+    ``_step_tool_input``), which propagates LangChain's tracing contextvars.
     Calling ``tool.func()`` directly bypasses tracing, so per-tool LLM runs
     appear as orphan ``RunnableSequence`` spans in LangSmith and the parent
     chat trace under-counts cost by 5-15x.

@@ -15,8 +15,11 @@ User identity gates persistence and operator-paid LLM access:
     Clerk session token (REST: `X-Clerk-Session-Token`; WS:
     `clerk_session_token`). `X-User-Id` / `user_id` is optional and, if sent,
     must equal the token's subject. Verified users unlock DB persistence and
-    may use the operator's env keys for `operator_lendable` models (bounded
-    by the per-user daily budget); other models need their own key.
+    may use the operator's env keys for `operator_lendable` models; other
+    models need their own key. Operator-key spend is bounded by the per-user
+    daily budget (`LLM_DAILY_BUDGET`), the global daily cap across all
+    signed-in users (`LLM_GLOBAL_DAILY_BUDGET`), and each account's share of
+    that cap (`LLM_USER_GLOBAL_SHARE`).
     An invalid/expired token alone means anonymous; a token that can't be
     checked at all (CLERK_ISSUER_URL unset, JWKS unreachable) is a 503 /
     WS error frame, not a silent downgrade.
@@ -25,12 +28,16 @@ If Clerk is unconfigured (local dev / self-host) verification is skipped and
 the single operator is trusted with env keys. `DISABLE_AUTH=true` does the same.
 
 Usage in a route:
-    from api.dependencies import ApiKeys, get_api_keys
+    from api.dependencies import ApiKeys, get_api_keys, resolve_model
 
     @router.get("/example")
-    async def example(keys: ApiKeys = Depends(get_api_keys)):
-        api_key = keys.require_provider_key(model.provider)
-        llm = create_llm(model_id, api_key)
+    async def example(
+        keys: ApiKeys = Depends(get_api_keys), x_model_id: str | None = Header(None),
+    ):
+        model, api_key = resolve_model(keys, x_model_id)
+        if not api_key:
+            raise HTTPException(400, f"{model.display_name} needs an API key")
+        llm = create_llm(model.id, api_key)
 """
 
 import asyncio
