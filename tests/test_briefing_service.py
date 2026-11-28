@@ -13,6 +13,7 @@ from agents.briefing.briefing_service import (
     TickerBriefing,
     _compute_diff,
     _format_relative_time,
+    _regime_headline,
     _invoke_with_timeout,
 )
 
@@ -496,6 +497,8 @@ class TestComputeDiff:
         }
         current = _make_current("NVDA", 245.0, "bearish")
         bullets = _compute_diff(prev, current)
+        assert bullets[0].startswith("Market regime unchanged")
+        bullets = bullets[1:]
         assert len(bullets) == 1
         assert "NVDA" in bullets[0]
         assert "bullish" in bullets[0]
@@ -507,7 +510,7 @@ class TestComputeDiff:
             "tickers": [{"ticker": "NVDA", "price": 245.10, "outlook": "bullish"}],
         }
         current = _make_current("NVDA", 225.32, "bullish")
-        bullets = _compute_diff(prev, current)
+        bullets = _compute_diff(prev, current)[1:]  # [0] is "regime unchanged"
         assert len(bullets) == 1
         assert "$245.10" in bullets[0]
         assert "$225.32" in bullets[0]
@@ -521,7 +524,7 @@ class TestComputeDiff:
         }
         current = _make_current("MSFT", 421.92, "bullish")
         bullets = _compute_diff(prev, current)
-        assert bullets == ["MSFT: new to briefing"]
+        assert bullets[1:] == ["MSFT: new to briefing"]  # [0] is "regime unchanged"
 
     def test_removed_ticker_is_not_reported(self):
         """Tickers in previous but not current are dropped — user cares about current watchlist."""
@@ -534,6 +537,135 @@ class TestComputeDiff:
         }
         current = _make_current("AAPL", 180.0, "neutral")
         assert _compute_diff(prev, current) == []
+
+    def test_reworded_regime_is_not_a_change(self):
+        """The reported bug: same regime, LLM appended prose the second time."""
+        headline = "TRANSITIONAL trend with ELEVATED volatility in a MARKDOWN phase."
+        prev = {
+            "market_regime": headline,
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "bullish"}],
+        }
+        current = _make_current(
+            "AAPL", 180.0, "bearish",
+            market_regime=headline + " Direction is unclear, so size positions cautiously.",
+        )
+        bullets = _compute_diff(prev, current)
+        assert bullets[0] == f"Market regime unchanged: {headline.rstrip('.')}"
+        assert not any("→" in b and "Market regime" in b for b in bullets)
+        assert sum("Market regime" in b for b in bullets) == 1
+
+    def test_unchanged_regime_alone_adds_no_section(self):
+        headline = "TRANSITIONAL trend with ELEVATED volatility in a MARKDOWN phase."
+        prev = {
+            "market_regime": headline,
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "neutral"}],
+        }
+        assert _compute_diff(prev, _make_current("AAPL", 180.0, "neutral", market_regime=headline)) == []
+
+    def test_changed_regime_shows_old_to_new_headlines_only(self):
+        prev = {
+            "market_regime": "BULLISH trend with LOW volatility in a MARKUP phase. Stay long.",
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "neutral"}],
+        }
+        current = _make_current(
+            "AAPL", 180.0, "neutral",
+            market_regime="BEARISH trend with HIGH volatility in a MARKDOWN phase. Defensive.",
+        )
+        assert _compute_diff(prev, current) == [
+            "Market regime: BULLISH trend with LOW volatility in a MARKUP phase"
+            " → BEARISH trend with HIGH volatility in a MARKDOWN phase"
+        ]
+
+    def test_detector_failure_leaves_regime_out_of_diff(self):
+        """No detector headline this run: the regime is LLM prose, so comparing
+        it with the stored headline would report a bogus change."""
+        prev = {
+            "market_regime": "TRANSITIONAL trend with ELEVATED volatility in a MARKDOWN phase.",
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "bullish"}],
+        }
+        current = _make_current(
+            "AAPL", 180.0, "bearish", market_regime="Choppy market, careful."
+        )
+        assert _compute_diff(prev, current, regime_known=False) == [
+            "AAPL: outlook bullish → bearish"
+        ]
+
+
+    def test_pre_pinning_prose_vs_new_headline_is_not_a_change(self):
+        """The reported bug: the stored LLM prose says "an accumulation phase"
+        where the pinned headline said "a ACCUMULATION phase"."""
+        prev = {
+            "market_regime": "Bullish trend with low volatility in an accumulation phase.",
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "bullish"}],
+        }
+        headline = _regime_headline(
+            {"trend": "bull", "volatility": "low", "phase": "accumulation"}
+        )
+        current = _make_current("AAPL", 180.0, "bearish", market_regime=headline)
+
+        bullets = _compute_diff(prev, current)
+
+        assert not any("→" in b and "Market regime" in b for b in bullets)
+        assert bullets[0] == f"Market regime unchanged: {headline.rstrip('.')}"
+        assert _compute_diff(prev, _make_current("AAPL", 180.0, "bullish", market_regime=headline)) == []
+
+    def test_bullish_to_bearish_is_still_reported(self):
+        prev = {
+            "market_regime": "Bullish trend with low volatility in an accumulation phase.",
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "neutral"}],
+        }
+        headline = _regime_headline(
+            {"trend": "bear", "volatility": "low", "phase": "accumulation"}
+        )
+        current = _make_current("AAPL", 180.0, "neutral", market_regime=headline)
+
+        assert _compute_diff(prev, current) == [
+            "Market regime: Bullish trend with low volatility in an accumulation phase"
+            " → BEAR trend with LOW volatility in an ACCUMULATION phase"
+        ]
+
+    @pytest.mark.parametrize("old", [
+        "Choppy market, careful.",
+        "Bullish trend with low volatility.",  # no phase
+        "Trend is unknown, volatility unknown, phase unknown.",
+        "Bullish or bearish trend with low volatility in a markup phase.",  # ambiguous
+        "",
+        None,
+    ])
+    def test_unparseable_previous_regime_gives_no_regime_bullet(self, old):
+        prev = {
+            "market_regime": old,
+            "tickers": [{"ticker": "AAPL", "price": 180.0, "outlook": "bullish"}],
+        }
+        current = _make_current(
+            "AAPL", 180.0, "bearish",
+            market_regime="BEARISH trend with HIGH volatility in a MARKDOWN phase.",
+        )
+        assert _compute_diff(prev, current) == ["AAPL: outlook bullish → bearish"]
+
+
+class TestRegimeHeadline:
+    def test_built_from_structured_regime(self):
+        regime = {"trend": "transitional", "volatility": "elevated", "phase": "markdown"}
+        assert _regime_headline(regime) == (
+            "TRANSITIONAL trend with ELEVATED volatility in a MARKDOWN phase."
+        )
+
+    @pytest.mark.parametrize("phase,article", [
+        ("accumulation", "an"),
+        ("markup", "a"),
+        ("markdown", "a"),
+        ("distribution", "a"),
+        ("consolidation", "a"),
+    ])
+    def test_article_follows_the_phase_word(self, phase, article):
+        headline = _regime_headline({"trend": "bull", "volatility": "low", "phase": phase})
+        assert f" in {article} {phase.upper()} phase." in headline
+
+    def test_none_when_detector_failed_or_incomplete(self):
+        assert _regime_headline({"error": "boom"}) is None
+        assert _regime_headline({"trend": "bull"}) is None
+        assert _regime_headline({}) is None
 
 
 class TestFormatRelativeTime:
@@ -617,3 +749,33 @@ class TestGenerateWithPreviousBriefing:
                         result = service.generate(["AAPL"], user_id="u1", model_id="m1")
         assert result.analysis.since_last == []
         assert result.analysis.since_last_label is None
+
+
+class TestRegimeStableAcrossRuns:
+    def test_llm_rewording_does_not_leak_into_regime_or_diff(self):
+        """LLM prose in market_regime is replaced by the detector's headline,
+        so a second run at the same regime reports it unchanged."""
+        regime = {"trend": "transitional", "volatility": "elevated", "phase": "markdown"}
+        headline = "TRANSITIONAL trend with ELEVATED volatility in a MARKDOWN phase."
+        wordy = _make_current(
+            "AAPL", 180.0, "bearish", market_regime=headline + " Direction is unclear...",
+        )
+        from langchain_core.language_models import FakeListChatModel
+
+        service = BriefingService(FakeListChatModel(responses=[wordy.model_dump_json()]))
+        prev = {
+            "market_regime": headline,
+            "created_at": (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+            "tickers": [{"ticker": "AAPL", "price": 170.0, "outlook": "bullish"}],
+        }
+
+        with patch.object(service, "_gather_ticker_data", return_value=[{"ticker": "AAPL", "price": 180}]):
+            with patch.object(service, "_get_market_regime", return_value=regime):
+                with patch.object(service, "_gather_news", return_value={"AAPL": []}):
+                    result = service.generate(
+                        ["AAPL"], user_id="u1", model_id="m1", previous_briefing=prev,
+                    )
+
+        assert result.analysis.market_regime == headline
+        assert result.analysis.since_last[0] == f"Market regime unchanged: {headline.rstrip('.')}"
+        assert not any("→ TRANSITIONAL" in b for b in result.analysis.since_last)

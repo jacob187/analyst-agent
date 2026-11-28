@@ -4,6 +4,7 @@ Uses PydanticOutputParser for structured, deterministic output (same pattern
 as SECDocumentProcessor in sec_llm_models.py).
 """
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
@@ -227,8 +228,16 @@ class BriefingService:
 
         result = self._synthesize(ticker_data, regime_data, news_data, config)
 
+        # The regime headline is deterministic data, not prose: pin it so the
+        # LLM rewording it run-to-run can't masquerade as a regime change.
+        headline = _regime_headline(regime_data)
+        if headline:
+            result.analysis.market_regime = headline
+
         if previous_briefing:
-            diff_lines = _compute_diff(previous_briefing, result.analysis)
+            diff_lines = _compute_diff(
+                previous_briefing, result.analysis, regime_known=headline is not None
+            )
             if diff_lines:
                 result.analysis.since_last = diff_lines
                 result.analysis.since_last_label = _format_relative_time(
@@ -544,19 +553,32 @@ def _invoke_with_timeout(search: Any, query: str, timeout_s: float) -> Optional[
 # "Since last briefing" diff
 # ---------------------------------------------------------------------------
 
-def _compute_diff(previous: dict, current: DailyBriefingAnalysis) -> list[str]:
+def _compute_diff(
+    previous: dict, current: DailyBriefingAnalysis, *, regime_known: bool = True
+) -> list[str]:
     """Build a list of human-readable bullets describing what changed.
 
     ``previous`` is a dict in the shape returned by ``get_recent_briefings``.
+    ``regime_known`` is False when the regime detector gave no headline this
+    run; the regime is then free LLM prose, so it is left out of the diff
+    rather than reported as a bogus change.
     Tickers present only in the previous briefing are ignored (the user
     cares about their current watchlist, not removed positions).
     Returns an empty list if nothing changed.
     """
     bullets: list[str] = []
 
-    prev_regime = (previous.get("market_regime") or "").strip()
-    if prev_regime and prev_regime != current.market_regime:
-        bullets.append(f"Market regime: {prev_regime} → {current.market_regime}")
+    # Compared by structured tokens (trend, volatility, phase), not wording: the
+    # stored text may be LLM prose. A side that doesn't yield all three tokens
+    # is unknown, so no regime bullet is emitted.
+    prev_regime = _regime_key(previous.get("market_regime")) if regime_known else ""
+    cur_regime = _regime_key(current.market_regime)
+    prev_tokens = _regime_tokens(prev_regime)
+    cur_tokens = _regime_tokens(cur_regime)
+    regime_comparable = prev_tokens is not None and cur_tokens is not None
+    regime_unchanged = regime_comparable and prev_tokens == cur_tokens
+    if regime_comparable and not regime_unchanged:
+        bullets.append(f"Market regime: {prev_regime} → {cur_regime}")
 
     prev_tickers = {t["ticker"]: t for t in previous.get("tickers", []) if t.get("ticker")}
 
@@ -583,7 +605,65 @@ def _compute_diff(previous: dict, current: DailyBriefingAnalysis) -> list[str]:
         if parts:
             bullets.append(f"{t.ticker}: " + ", ".join(parts))
 
+    # Say so once when the regime held, but only alongside other changes —
+    # an unchanged regime alone isn't worth a "since last briefing" section.
+    if regime_unchanged and bullets:
+        bullets.insert(0, f"Market regime unchanged: {cur_regime}")
+
     return bullets
+
+
+def _regime_headline(regime: dict[str, Any]) -> Optional[str]:
+    """Canonical one-line regime summary from the structured detector output.
+
+    Returns None when the detector failed or lacks a field, so the LLM's own
+    summary is kept as a fallback.
+    """
+    if not regime or "error" in regime:
+        return None
+    trend, vol, phase = (regime.get(k) for k in ("trend", "volatility", "phase"))
+    if not (trend and vol and phase):
+        return None
+    phase = str(phase).upper()
+    article = "an" if phase[0] in "AEIOU" else "a"
+    return f"{str(trend).upper()} trend with {str(vol).upper()} volatility in {article} {phase} phase."
+
+
+# The detector's vocabulary; LLM prose from older briefings says "Bullish".
+_REGIME_TREND = re.compile(r"\b(bull|bullish|bear|bearish|transitional)\b", re.IGNORECASE)
+_REGIME_VOLATILITY = re.compile(r"\b(low|moderate|elevated|high)\b", re.IGNORECASE)
+_REGIME_PHASE = re.compile(
+    r"\b(consolidation|markup|distribution|markdown|accumulation)\b", re.IGNORECASE
+)
+
+
+def _regime_tokens(text: str) -> Optional[tuple[str, str, str]]:
+    """(trend, volatility, phase) named in a regime sentence, case-insensitively.
+
+    None unless each of the three is named exactly once (several different
+    words for one of them is ambiguous), so prose that doesn't pin the regime
+    down is never compared.
+    """
+    found = []
+    for pattern in (_REGIME_TREND, _REGIME_VOLATILITY, _REGIME_PHASE):
+        words = {w.lower() for w in pattern.findall(text)}
+        if len(words) != 1:
+            return None
+        found.append(words.pop())
+    trend = found[0].removesuffix("ish")
+    return trend, found[1], found[2]
+
+
+def _regime_key(text: Any) -> str:
+    """The regime's headline sentence, ignoring any elaboration after it.
+
+    Briefings saved before the headline was pinned carry LLM prose such as
+    "X trend ... phase. Direction is unclear..."; only the first sentence
+    identifies the regime.
+    """
+    if not isinstance(text, str):
+        return ""
+    return text.strip().split(". ", 1)[0].strip().rstrip(".")
 
 
 def _format_relative_time(created_at: Any) -> str:
