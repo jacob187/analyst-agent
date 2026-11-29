@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { WS_BASE, DEV_USER_ID } from "@/lib/constants";
 import { api, getClerkIdentity } from "@/lib/api";
 import { useAuthReady } from "@/hooks/useAuthReady";
-import type { ApiKeys, StreamingMessage, WsMessage } from "@/types";
+import type { ApiKeys, FigureCheck, StreamingMessage, WsMessage } from "@/types";
 
 export type WsStatus =
   | "connecting"
@@ -30,6 +30,51 @@ const MAX_RECONNECT_ATTEMPTS = 10;
 // Everything else (1006 network drop, 1011/1012/1013 server restart/overload)
 // is treated as transient.
 const NO_RECONNECT_CODES = new Set([1000, 1001, 1008]);
+
+// The server's figure_checks frame crosses a trust boundary: keep only entries
+// with the exact contract shape and a known status, drop the rest.
+const isStr = (v: unknown): v is string => typeof v === "string";
+const isOffset = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0;
+
+function parseFigureChecks(raw: unknown): FigureCheck[] {
+  if (!Array.isArray(raw)) return [];
+  const checks: FigureCheck[] = [];
+  for (const c of raw) {
+    if (typeof c !== "object" || c === null) continue;
+    const r = c as Record<string, unknown>;
+    if (
+      !isStr(r.text) ||
+      r.text === "" ||
+      !isOffset(r.start) ||
+      !isOffset(r.end) ||
+      r.end <= r.start ||
+      (r.status !== "verified" && r.status !== "mismatch") ||
+      !isStr(r.concept) ||
+      !isStr(r.label) ||
+      !isStr(r.fiscal_period) ||
+      typeof r.filing_value !== "number" ||
+      !Number.isFinite(r.filing_value) ||
+      !isStr(r.form) ||
+      !isStr(r.accession)
+    ) {
+      continue;
+    }
+    checks.push({
+      text: r.text,
+      start: r.start,
+      end: r.end,
+      status: r.status,
+      concept: r.concept,
+      label: r.label,
+      fiscal_period: r.fiscal_period,
+      filing_value: r.filing_value,
+      form: r.form,
+      accession: r.accession,
+    });
+  }
+  return checks;
+}
 
 interface UseWebSocketOptions {
   ticker: string;
@@ -65,6 +110,9 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
   // runs updaters lazily, so a ref mutated or read there can be stale by the
   // time it runs — which split one reply across two bubbles.
   const streamingIdRef = useRef<string | null>(null);
+  // Id of the bubble the latest `response` finalized: the target of the
+  // `figure_checks` frame that may follow it. Cleared by the next query.
+  const lastAnswerIdRef = useRef<string | null>(null);
   // Reconnect bookkeeping. `resumeSessionRef` is the server session id from the
   // last auth_success on this effect's lifetime, so a reconnect resumes it even
   // when the session id wasn't passed in as a prop (a brand-new session).
@@ -232,8 +280,10 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
         case "response": {
           const id = streamingIdRef.current;
           const isToken = data.type === "token";
+          if (!isToken) lastAnswerIdRef.current = id;
           if (id === null) {
             const newId = crypto.randomUUID();
+            if (!isToken) lastAnswerIdRef.current = newId;
             // A final response closes the cycle; a token opens one.
             streamingIdRef.current = isToken ? newId : null;
             setMessages((prev) => [
@@ -271,6 +321,19 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
               prev.filter((m) => !(m.isStreaming && !m.content))
             );
           }
+          break;
+        }
+
+        case "figure_checks": {
+          const id = lastAnswerIdRef.current;
+          lastAnswerIdRef.current = null; // at most one frame per answer
+          const checks = parseFigureChecks(data.checks);
+          if (id === null || checks.length === 0) break;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === id && !m.figureChecks ? { ...m, figureChecks: checks } : m
+            )
+          );
           break;
         }
 
@@ -320,6 +383,7 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
           else setCompletedAnswers((n) => n + 1);
           const id = streamingIdRef.current;
           streamingIdRef.current = null;
+          lastAnswerIdRef.current = null;
           const errorText = `Error: ${data.message ?? "Unknown error"}`;
           if (id === null) {
             setMessages((prev) => [
@@ -447,6 +511,7 @@ export function useWebSocket({ ticker, keys, sessionId }: UseWebSocketOptions) {
   const sendMessage = useCallback((text: string) => {
     if (wsRef.current?.readyState !== WebSocket.OPEN) return;
     streamingIdRef.current = null;
+    lastAnswerIdRef.current = null;
     setMessages((prev) => [
       ...prev,
       { id: crypto.randomUUID(), role: "user", content: text },

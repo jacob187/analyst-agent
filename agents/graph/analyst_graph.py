@@ -16,6 +16,8 @@ import contextlib
 import json
 import logging
 import os
+import threading
+from collections import Counter
 from typing import Dict, Any, TypedDict, Annotated, Optional, List, Literal, Generator, Union, Awaitable, Callable, AsyncIterator
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -38,6 +40,9 @@ from agents.planner import (
     AnalysisStep,
     create_planner,
 )
+from agents.sec_workflow import analysis_cache
+from agents.sec_workflow.statement_facts import StatementFact, filing_facts
+from agents.verification import check_figures, company_names, has_candidates
 from api.llm_concurrency import llm_slot
 
 logger = logging.getLogger(__name__)
@@ -58,6 +63,11 @@ LLM_STREAM_MAX_SECONDS = float(os.getenv("LLM_STREAM_MAX_SECONDS", "300"))
 # multi-turn sessions compound their input tokens. The current user message is
 # always preserved (it's the last in `messages`).
 MESSAGES_HISTORY_LIMIT = int(os.getenv("MESSAGES_HISTORY_LIMIT", "30"))
+
+# Ceiling on loading a company's XBRL facts to check an answer's figures
+# (an EDGAR fetch on first use). Past it the answer goes out unchecked. The
+# chat socket takes the next query only once the check is done.
+FIGURE_CHECK_TIMEOUT = float(os.getenv("FIGURE_CHECK_TIMEOUT_SECONDS", "5"))
 
 
 def _truncate_messages(messages: List[BaseMessage], limit: int = MESSAGES_HISTORY_LIMIT) -> List[BaseMessage]:
@@ -213,6 +223,7 @@ class AnalysisState(TypedDict):
 
     # Output
     final_response: str
+    figure_checks: List[dict]  # FigureCheck.to_json() per checked figure
 
 
 def _get_latest_query(messages: List[BaseMessage]) -> str:
@@ -670,6 +681,87 @@ def create_synthesizer_node(llm: BaseChatModel, ticker: str):
     return synthesizer
 
 
+# Per ticker: figure-check fact loads still running after their check timed
+# out. A worker thread can't be cancelled, so a later check of the ticker is
+# skipped instead of stacking another load (and its EDGAR locks) behind it.
+# Threading primitives: loads finish on worker threads, and the API may run
+# more than one event loop.
+_stalled_loads: Counter[str] = Counter()
+_stalled_lock = threading.Lock()
+
+
+class _FactsLoad:
+    """One worker-thread load of a ticker's statement facts and the names
+    that mean the company (``company_names``)."""
+
+    def __init__(self, ticker: str):
+        self.ticker = ticker
+        self.key = ticker.upper()
+        self.done = False
+        self.stalled = False
+
+    def run(self) -> tuple[list[StatementFact], tuple[str, ...]]:
+        try:
+            facts = filing_facts(self.ticker)
+            if not facts:
+                return facts, ()
+            # filing_facts loaded the company (the shared retriever), so its
+            # name costs no EDGAR request.
+            name = analysis_cache.get_retriever(self.ticker).company.name
+            return facts, company_names(self.ticker, name)
+        finally:
+            with _stalled_lock:
+                self.done = True
+                if self.stalled:
+                    _stalled_loads[self.key] -= 1
+                    if _stalled_loads[self.key] <= 0:
+                        del _stalled_loads[self.key]
+
+    def stall(self) -> None:
+        """Its check gave up waiting: until it finishes, checks of the ticker skip."""
+        with _stalled_lock:
+            if not self.done:
+                self.stalled = True
+                _stalled_loads[self.key] += 1
+
+
+def create_verifier_node():
+    """Create the verifier node: checks the answer's dollar figures against
+    the company's XBRL face statements (``check_figures``). No LLM.
+
+    Facts are loaded only when the answer has a figure to check, under
+    ``FIGURE_CHECK_TIMEOUT``, and not while an earlier timed-out load of the
+    ticker is still running. Any failure leaves the answer unchecked
+    (``figure_checks`` empty) rather than failing the turn.
+    """
+
+    async def verifier(state: AnalysisState) -> Dict[str, Any]:
+        # Offsets must index the exact string stream() sends as the response.
+        text = extract_text(state.get("final_response") or "")
+        if not has_candidates(text):
+            return {"figure_checks": []}
+        ticker = state["ticker"]
+        load = _FactsLoad(ticker)
+        with _stalled_lock:
+            stalled = _stalled_loads[load.key] > 0
+        if stalled:
+            logger.info("[%s] figure check skipped: an earlier facts load is still running", ticker)
+            return {"figure_checks": []}
+        try:
+            facts, names = await asyncio.wait_for(
+                asyncio.to_thread(load.run), timeout=FIGURE_CHECK_TIMEOUT
+            )
+            checks = check_figures(text, facts, entity_names=names)
+        except Exception as e:
+            if isinstance(e, TimeoutError):
+                load.stall()
+            logger.warning("[%s] figure check skipped: %s: %s", ticker, type(e).__name__, e)
+            return {"figure_checks": []}
+        return {"figure_checks": [check.to_json() for check in checks]}
+
+    return verifier
+
+
 # =============================================================================
 # Routing Functions
 # =============================================================================
@@ -710,8 +802,8 @@ def create_planning_workflow(
 
     Flow:
     1. Router classifies query complexity
-    2. Simple → ReAct agent → END
-    3. Complex → Planner → dispatch_steps (Send fan-out) → Worker (×N) → Reconciler → Synthesizer → END
+    2. Simple → ReAct agent → Verifier → END
+    3. Complex → Planner → dispatch_steps (Send fan-out) → Worker (×N) → Reconciler → Synthesizer → Verifier → END
 
     Args:
         llm: Main LLM for router, planner, react agent (must NOT have thinking
@@ -744,13 +836,14 @@ def create_planning_workflow(
     workflow.add_node("worker", create_worker_node(tools_dict))
     workflow.add_node("reconciler", create_reconciler_node())
     workflow.add_node("synthesizer", create_synthesizer_node(synthesizer_llm or llm, ticker))
+    workflow.add_node("verifier", create_verifier_node())
 
     # Set entry point
     workflow.set_entry_point("router")
 
     # Add edges
     workflow.add_conditional_edges("router", route_by_complexity)
-    workflow.add_edge("react_agent", END)
+    workflow.add_edge("react_agent", "verifier")
     # Planner fans out one Send per plan step → worker (parallel within one
     # superstep). If the plan is empty, dispatch_steps routes straight to
     # synthesizer instead, bypassing the reconciler; if planning failed, to
@@ -763,7 +856,9 @@ def create_planning_workflow(
     # structured `conflicts` list for the synthesizer to surface explicitly.
     workflow.add_edge("worker", "reconciler")
     workflow.add_edge("reconciler", "synthesizer")
-    workflow.add_edge("synthesizer", END)
+    workflow.add_edge("synthesizer", "verifier")
+    # Pure Python (no LLM): checks the answer's figures against the filing.
+    workflow.add_edge("verifier", END)
 
     return workflow.compile()
 
@@ -814,6 +909,7 @@ class PlanningAgent:
             "step_results": {},
             "conflicts": [],
             "final_response": "",
+            "figure_checks": [],
         }
 
     async def invoke(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
@@ -824,18 +920,20 @@ class PlanningAgent:
             inputs: Dict with "messages" key containing conversation history
 
         Returns:
-            Dict with "messages" key containing updated conversation
+            Dict with "messages" (the updated conversation) and
+            "figure_checks" (the answer's checked figures, as JSON dicts)
         """
         messages = inputs.get("messages", [])
         initial_state = self._build_initial_state(messages)
 
         final_state = await self.workflow.ainvoke(initial_state)
 
+        checks = final_state.get("figure_checks") or []
         response = final_state.get("final_response", "")
         if response:
-            return {"messages": messages + [AIMessage(content=response)]}
+            return {"messages": messages + [AIMessage(content=response)], "figure_checks": checks}
 
-        return {"messages": messages}
+        return {"messages": messages, "figure_checks": checks}
 
     def _worker_tool_events(
         self,
@@ -892,6 +990,12 @@ class PlanningAgent:
         - {"type": "thinking", "message": str}
         - {"type": "token",    "message": str}
         - {"type": "response", "message": str}
+        - {"type": "figure_checks", "checks": [FigureCheck JSON]}: after the
+          response, only when a figure was checked
+
+        The verifier runs after the response is sent, so it gets no "node"
+        event: a status update then would open a new, never-closed bubble in
+        the client.
         """
         messages = inputs.get("messages", [])
         initial_state = self._build_initial_state(messages)
@@ -906,6 +1010,12 @@ class PlanningAgent:
 
             # chunk is {node_name: state_delta}
             for node_name, state_update in chunk.items():
+                if node_name == "verifier":
+                    checks = state_update.get("figure_checks")
+                    if checks:
+                        yield {"type": "figure_checks", "checks": checks}
+                    continue
+
                 yield {
                     "type": "node",
                     "node": node_name,

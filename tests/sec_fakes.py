@@ -615,6 +615,9 @@ class FakeEdgar:
     outage: Exception | None = None
     # ``Company(ticker)`` builds that hit the outage (each a failed request).
     failed_companies: int = 0
+    # When set, each ``Company(ticker)`` build (counted first) waits for this
+    # event: a cold EDGAR load that hangs.
+    gate: threading.Event | None = None
     # Newest filings (all forms) on the recent submissions page; None: all.
     recent_size: int | None = None
     # Older submissions pages one full load downloads (edgartools ``files``).
@@ -639,6 +642,8 @@ class FakeEdgar:
             self.failed_companies += 1
             raise self.outage
         self.companies += 1
+        if self.gate is not None:
+            self.gate.wait()
         return _FakeCompany(self, ticker)
 
     def install(self, monkeypatch) -> "FakeEdgar":

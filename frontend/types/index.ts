@@ -307,7 +307,23 @@ export type WsMessageType =
   | "thinking"
   | "token"
   | "response"
+  | "figure_checks"
   | "error";
+
+/** One dollar figure in an answer the server checked against the filing's XBRL
+ *  statements. `start`/`end` are offsets into the answer's markdown source. */
+export interface FigureCheck {
+  text: string;
+  start: number;
+  end: number;
+  status: "verified" | "mismatch";
+  concept: string;
+  label: string;
+  fiscal_period: string;
+  filing_value: number;
+  form: string;
+  accession: string;
+}
 
 export interface WsMessage {
   type: WsMessageType;
@@ -320,6 +336,8 @@ export interface WsMessage {
   total?: number;
   free_trial?: boolean;
   free_trial_queries?: number | null;
+  /** `figure_checks` frames: unvalidated until parseFigureChecks. */
+  checks?: unknown;
 }
 
 // ─── UI State ──────────────────────────────────────────────────────────────────
@@ -331,4 +349,5 @@ export interface StreamingMessage {
   thinking?: string;
   isStreaming?: boolean;
   status?: string;
+  figureChecks?: FigureCheck[];
 }
