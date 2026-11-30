@@ -53,6 +53,24 @@ class RunMeta(BaseModel):
     pricing: Pricing
 
 
+class FigureOutcome(BaseModel):
+    """One ``expected`` figure of a question, scored against the filing's XBRL.
+
+    ``status``: ``correct`` (a verified check on the concept and period),
+    ``wrong`` (a mismatch), ``missing`` (the answer states no checkable figure
+    for it, or there is no answer) or ``unresolved`` (the filing facts could
+    not be read, or do not cover the period: the answer is not at fault).
+    ``checks`` are the figure checker's results on that concept and period.
+    """
+
+    concept: str
+    fiscal_period: str  # as written in the question: ``latest_fy`` or ``FY2025``
+    form: str
+    resolved_period: str | None = None  # ``FY2025`` once ``latest_fy`` is looked up
+    status: Literal["correct", "wrong", "missing", "unresolved"]
+    checks: list[dict] = Field(default_factory=list)
+
+
 class QuestionResult(BaseModel):
     """``questions/<id>.json``: one question's answer plus metrics from spans."""
 
@@ -83,6 +101,9 @@ class QuestionResult(BaseModel):
     evidence: list[ToolEvidence] | None = None
     # True when any evidence item was cut or dropped by the storage caps.
     evidence_truncated: bool = False
+    # Known-answer scoring of the question's ``expected`` figures. None = the
+    # question has none (or the file predates this field).
+    figures: list[FigureOutcome] | None = None
 
 
 class JudgedQuestion(BaseModel):

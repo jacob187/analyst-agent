@@ -23,6 +23,7 @@ from evals.benchmark.common import (
     utc_now,
 )
 from evals.benchmark.isolation import isolated_db
+from evals.benchmark.known_answers import score_result
 from evals.benchmark.metrics import ROOT_SPAN_NAME, SPAN_ATTRIBUTE_CAP, SpanMetrics, extract_metrics
 from evals.benchmark.pricing import pricing_from_model
 from evals.benchmark.questions import Question, question_set_hash
@@ -97,7 +98,7 @@ async def run_question(builder: Builder, question: Question, model_id: str, time
     errors = [scrub_secrets(e) for e in metrics.errors]
     if failure and failure not in errors:
         errors.insert(0, failure)
-    return QuestionResult(
+    result = QuestionResult(
         id=question.id,
         ticker=question.ticker,
         category=question.category,
@@ -115,6 +116,9 @@ async def run_question(builder: Builder, question: Question, model_id: str, time
             ],
         },
     )
+    # Deterministic known-answer scoring: XBRL facts and the figure checker, no LLM.
+    await score_result(result, question.expected)
+    return result
 
 
 async def run_benchmark(

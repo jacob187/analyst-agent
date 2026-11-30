@@ -136,3 +136,41 @@
   ticker: JPM
   category: market_news
   question: Give me a quick overview of broad market conditions today (major indices, VIX, Treasury yields) and how banks like JPMorgan are positioned in it.
+
+# Known answers: `expected` names the figures the answer must state (never their
+# values). They are read from the latest filing's XBRL when the run is scored and
+# checked by the deterministic figure checker (agents/verification/figures.py);
+# `concept` is a key of its CONCEPTS table or a us-gaap_ concept name, and
+# `fiscal_period` is latest_fy or FY2025-style. The wording asks for the fiscal
+# year because the checker only calls a figure wrong when its year is stated.
+- id: aapl-known-revenue-net-income
+  ticker: AAPL
+  category: filing_lookup
+  question: What were Apple's net sales and net income for its most recent fiscal year? Give each figure in dollars and name the fiscal year it is for.
+  expected:
+    - {concept: revenue, fiscal_period: latest_fy, form: 10-K}
+    - {concept: net_income, fiscal_period: latest_fy, form: 10-K}
+
+- id: nvda-known-revenue-operating-cash-flow
+  ticker: NVDA
+  category: filing_lookup
+  question: What were NVIDIA's revenue and net cash provided by operating activities for its most recent fiscal year? Give each figure in dollars and name the fiscal year it is for.
+  expected:
+    - {concept: revenue, fiscal_period: latest_fy, form: 10-K}
+    - {concept: operating_cash_flow, fiscal_period: latest_fy, form: 10-K}
+
+- id: aapl-known-total-assets
+  ticker: AAPL
+  category: filing_lookup
+  question: What were Apple's total assets and total liabilities at the end of its most recent fiscal year? Give each figure in dollars and name the fiscal year it is for.
+  expected:
+    - {concept: total_assets, fiscal_period: latest_fy, form: 10-K}
+    - {concept: total_liabilities, fiscal_period: latest_fy, form: 10-K}
+
+- id: jpm-known-net-income-total-assets
+  ticker: JPM
+  category: filing_lookup
+  question: What were JPMorgan's net income and total assets for its most recent fiscal year? Give each figure in dollars and name the fiscal year it is for.
+  expected:
+    - {concept: net_income, fiscal_period: latest_fy, form: 10-K}
+    - {concept: total_assets, fiscal_period: latest_fy, form: 10-K}

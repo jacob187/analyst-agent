@@ -15,7 +15,7 @@ from fpdf import FPDF
 
 from evals.benchmark.pricing import cost_text, estimate_cost, usage_text
 from evals.benchmark.runs import LoadedRun
-from evals.benchmark.schemas import Judgement, JudgedQuestion, QuestionResult
+from evals.benchmark.schemas import FigureOutcome, Judgement, JudgedQuestion, QuestionResult
 
 _FONT = "Helvetica"
 _LINE_H = 4.4
@@ -195,6 +195,23 @@ def _metrics_line(run: LoadedRun, r: QuestionResult | None) -> str:
     return line
 
 
+def _outcome_text(o: FigureOutcome) -> str:
+    text = f"{o.concept} {o.resolved_period or o.fiscal_period} ({o.form}): {o.status}"
+    mismatch = next((c for c in o.checks if c.get("status") == "mismatch"), None)
+    if o.status == "wrong" and mismatch is not None:
+        value = mismatch["filing_value"]
+        shown = f"{value:,.0f}" if abs(value) >= 1000 else f"{value:,.2f}"
+        text += f" (answer said {mismatch['text']}, filing has {shown})"
+    return text
+
+
+def _figures_line(run: LoadedRun, r: QuestionResult | None) -> str | None:
+    """The known-answer outcome of each expected figure (None = none expected)."""
+    if r is None or not r.figures:
+        return None
+    return f"{run.label}: known answers (XBRL) - " + "; ".join(_outcome_text(o) for o in r.figures)
+
+
 def render_report(
     runs: list[LoadedRun], judgement: Judgement | None, summary: dict[str, Any]
 ) -> bytes:
@@ -224,13 +241,14 @@ def render_report(
             _num(m["latency_s"], ".1f"), cost_text(t["cost_usd"]),
             "-" if j is None else f"{j['wins']}/{j['ties']}/{j['losses']}",
             "-" if j is None else f"{j['unique_factual_errors']} / {j['opponent_unique_factual_errors']}",
+            "-" if run["figures_correct"] is None else run["figures_correct"]["text"],
         ])
     _table(
         pdf,
         ["Run", "Architecture", "Model", "Answered", "LLM calls", "In tok", "Out tok",
-         "Latency s", "Total cost", "W/T/L", "Unique errors (own / opp)"],
+         "Latency s", "Total cost", "W/T/L", "Unique errors (own / opp)", "Figures correct (XBRL)"],
         rows,
-        [38, 24, 40, 18, 18, 18, 18, 20, 22, 18, 41],
+        [28, 20, 30, 14, 14, 14, 14, 16, 18, 14, 28, 52],
     )
     pdf.ln(3)
 
@@ -320,6 +338,8 @@ def render_report(
         pdf.ln(1)
         for run, r in zip(runs, results):
             _paragraph(pdf, _metrics_line(run, r), size=8)
+            if (figures := _figures_line(run, r)) is not None:
+                _paragraph(pdf, figures, size=8)
         pdf.ln(1)
         for line in _verdict_lines(qid, judgement, runs):
             _paragraph(pdf, line, size=9, style="B" if line.startswith("Judge verdict") else "")
