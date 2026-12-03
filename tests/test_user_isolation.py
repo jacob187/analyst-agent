@@ -28,21 +28,12 @@ USER_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 USER_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 
 
-@pytest.fixture
-async def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await init_db()
-    yield
-    await db_module.close_db()
-
-
 # =========================================================================
 # Watchlist isolation
 # =========================================================================
 
 class TestWatchlistIsolation:
-    async def test_users_have_separate_watchlists(self, db):
+    async def test_users_have_separate_watchlists(self, temp_db):
         await add_to_watchlist("AAPL", USER_A)
         await add_to_watchlist("MSFT", USER_B)
 
@@ -52,7 +43,7 @@ class TestWatchlistIsolation:
         assert [t["ticker"] for t in a_list] == ["AAPL"]
         assert [t["ticker"] for t in b_list] == ["MSFT"]
 
-    async def test_same_ticker_both_users(self, db):
+    async def test_same_ticker_both_users(self, temp_db):
         await add_to_watchlist("AAPL", USER_A)
         await add_to_watchlist("AAPL", USER_B)
 
@@ -62,7 +53,7 @@ class TestWatchlistIsolation:
         assert len(a_list) == 1
         assert len(b_list) == 1
 
-    async def test_remove_only_affects_own_watchlist(self, db):
+    async def test_remove_only_affects_own_watchlist(self, temp_db):
         await add_to_watchlist("AAPL", USER_A)
         await add_to_watchlist("AAPL", USER_B)
 
@@ -77,19 +68,19 @@ class TestWatchlistIsolation:
 # =========================================================================
 
 class TestSessionIsolation:
-    async def test_users_get_separate_sessions_for_same_ticker(self, db):
+    async def test_users_get_separate_sessions_for_same_ticker(self, temp_db):
         a_session = await get_or_create_session("AAPL", USER_A)
         b_session = await get_or_create_session("AAPL", USER_B)
 
         assert a_session != b_session
 
-    async def test_get_session_by_ticker_scoped_to_user(self, db):
+    async def test_get_session_by_ticker_scoped_to_user(self, temp_db):
         await get_or_create_session("AAPL", USER_A)
 
         assert (await get_session_by_ticker("AAPL", USER_A)) is not None
         assert (await get_session_by_ticker("AAPL", USER_B)) is None
 
-    async def test_get_tickers_scoped_to_user(self, db):
+    async def test_get_tickers_scoped_to_user(self, temp_db):
         await get_or_create_session("AAPL", USER_A)
         await get_or_create_session("MSFT", USER_B)
 
@@ -99,7 +90,7 @@ class TestSessionIsolation:
         assert [t["ticker"] for t in a_tickers] == ["AAPL"]
         assert [t["ticker"] for t in b_tickers] == ["MSFT"]
 
-    async def test_sessions_for_ticker_scoped_to_user(self, db):
+    async def test_sessions_for_ticker_scoped_to_user(self, temp_db):
         await get_or_create_session("AAPL", USER_A)
         await get_or_create_session("AAPL", USER_B)
 
@@ -110,7 +101,7 @@ class TestSessionIsolation:
         assert len(b_sessions) == 1
         assert a_sessions[0]["id"] != b_sessions[0]["id"]
 
-    async def test_idor_session_user_mismatch(self, db):
+    async def test_idor_session_user_mismatch(self, temp_db):
         """User B cannot access user A's session even with the session ID."""
         a_session_id = await get_or_create_session("AAPL", USER_A)
         await save_message(a_session_id, "user", "secret question")
@@ -122,7 +113,7 @@ class TestSessionIsolation:
         assert session["user_id"] == USER_A
         assert session["user_id"] != USER_B
 
-    async def test_messages_inherited_from_session(self, db):
+    async def test_messages_inherited_from_session(self, temp_db):
         """Messages are scoped via session ownership — no direct user_id needed."""
         a_session = await get_or_create_session("AAPL", USER_A)
         b_session = await get_or_create_session("AAPL", USER_B)
@@ -150,7 +141,7 @@ SAMPLE_TICKER = [{
 
 
 class TestBriefingIsolation:
-    async def test_briefings_scoped_to_user(self, db):
+    async def test_briefings_scoped_to_user(self, temp_db):
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="Long",
             alerts_json="[]", thinking=None, tickers=SAMPLE_TICKER,
@@ -170,7 +161,7 @@ class TestBriefingIsolation:
         assert len(b_briefings) == 1
         assert b_briefings[0]["market_regime"] == "Bear"
 
-    async def test_briefing_history_scoped_to_user(self, db):
+    async def test_briefing_history_scoped_to_user(self, temp_db):
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="Long",
             alerts_json="[]", thinking=None, tickers=SAMPLE_TICKER,
@@ -183,7 +174,7 @@ class TestBriefingIsolation:
         assert len(a_history) == 1
         assert len(b_history) == 0
 
-    async def test_none_user_id_returns_empty(self, db):
+    async def test_none_user_id_returns_empty(self, temp_db):
         """Safety: get_recent_briefings with None user_id returns empty."""
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="Long",
@@ -198,7 +189,7 @@ class TestBriefingIsolation:
 # =========================================================================
 
 class TestCompanyActivityIsolation:
-    async def test_activity_scoped_to_user(self, db):
+    async def test_activity_scoped_to_user(self, temp_db):
         await get_or_create_session("AAPL", USER_A)
         await save_briefing(
             raw_json="{}", market_regime="Bull", market_positioning="Long",

@@ -144,24 +144,13 @@ class TestIsolatedDb:
         assert db_module.DB_PATH == default_db
         assert db_module._db is None
 
-    async def test_run_json_records_the_isolated_db_and_the_note_says_so(self, default_db, model, tmp_path):
+    async def test_run_json_with_the_retired_db_and_notes_fields_still_loads(self, default_db, model, tmp_path):
         out = tmp_path / "run"
         meta = await run_benchmark("cache", model, [_q("q1")], out, progress=lambda _m: None)
-
-        assert meta.db == "isolated"
-        assert json.loads((out / "run.json").read_text())["db"] == "isolated"
-        assert load_run(out).meta.db == "isolated"
-        note = meta.notes[0]
-        assert "fresh temporary SQLite database" in note
-        assert "per process" not in note and "in-process" not in note
-
-    async def test_run_json_from_before_isolation_still_loads(self, default_db, model, tmp_path):
-        out = tmp_path / "run"
-        await run_benchmark("cache", model, [_q("q1")], out, progress=lambda _m: None)
         raw = json.loads((out / "run.json").read_text())
-        del raw["db"]
+        raw.update(db="isolated", notes=["recorded by an earlier version"])
         (out / "run.json").write_text(json.dumps(raw))
-        assert load_run(out).meta.db is None
+        assert load_run(out).meta == meta
 
 
 class TestCompareModelsIsolation:
@@ -189,8 +178,6 @@ class TestCompareModelsIsolation:
         # Reference run then the other model's run: both start empty. Without per-run
         # databases the second run would open with a hit.
         assert LOOKUPS == [("AAPL", False), ("AAPL", True), ("AAPL", False), ("AAPL", True)]
-        for model_id in (get_free_tier_model().id, paid.id):
-            assert load_run(tmp_path / "out" / "runs" / model_id).meta.db == "isolated"
         assert not default_db.exists()
 
 
@@ -250,10 +237,6 @@ class TestProcessCaches:
         assert set(first_run_q1.values()) == {0}
         assert set(first_run_q2.values()) == {1}  # within a run the caches do warm up
         assert set(second_run_q1.values()) == {0}  # the next model's run does not inherit them
-
-    async def test_the_run_note_says_what_is_reset(self, default_db, model, tmp_path):
-        meta = await run_benchmark("probe", model, [_q("q1")], tmp_path / "run", progress=lambda _m: None)
-        assert "caches are cleared" in meta.notes[0]
 
 
 class TestOtelTruncationWarning:

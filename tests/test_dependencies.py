@@ -471,20 +471,6 @@ class TestTokenIsIdentityRest:
         assert result.user_id is None
 
 
-@pytest.fixture
-def temp_db(tmp_path, monkeypatch):
-    """Throwaway SQLite file with the schema initialised (real DB, no mocks)."""
-    import asyncio
-
-    import api.db as db_module
-
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "deps.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    asyncio.run(db_module.init_db())
-    yield db_module
-    asyncio.run(db_module.close_db())
-
-
 class TestTokenIdentityEndpoint:
     """End-to-end through TestClient: `GET /sessions/{id}/messages` scopes the
     session lookup to the user id derived from the Clerk token."""
@@ -494,8 +480,8 @@ class TestTokenIdentityEndpoint:
         import asyncio
 
         async def _seed():
-            session_id = await temp_db.get_or_create_session("AAPL", TEST_SUB)
-            await temp_db.save_message(session_id, "user", "hello from the token user")
+            session_id = await db_module.get_or_create_session("AAPL", TEST_SUB)
+            await db_module.save_message(session_id, "user", "hello from the token user")
             return session_id
 
         return asyncio.run(_seed())
@@ -601,16 +587,6 @@ class TestTokenIdentityEndpoint:
         assert len(resp.json()["messages"]) == 1
 
 
-@pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    """Fresh temp SQLite so /env-keys never touches the real data/chats.db."""
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
-
-
 class TestEnvKeyGate:
     """With Clerk enabled, the operator's env keys are lent only to verified
     signed-in users — never to anonymous callers. This is the cost boundary:
@@ -685,7 +661,7 @@ class TestEnvKeyGate:
         assert result.google_api_key is None
 
     @pytest.mark.eval_unit
-    async def test_env_keys_endpoint_hides_provider_from_anon(self, clerk_env, fresh_db, monkeypatch):
+    async def test_env_keys_endpoint_hides_provider_from_anon(self, clerk_env, temp_db, monkeypatch):
         # /env-keys must not advertise the operator key to anonymous callers,
         # or the UI renders chat/filings affordances the backend then refuses.
         from api.routes.models import env_keys
@@ -700,7 +676,7 @@ class TestEnvKeyGate:
         assert body["operator_models"] == []
 
     @pytest.mark.eval_unit
-    async def test_env_keys_endpoint_shows_provider_to_verified(self, clerk_env, rsa_keypair, fresh_db, monkeypatch):
+    async def test_env_keys_endpoint_shows_provider_to_verified(self, clerk_env, rsa_keypair, temp_db, monkeypatch):
         from api.routes.models import env_keys
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         priv, _ = rsa_keypair
@@ -960,38 +936,30 @@ class TestClerkVerificationOffLoop:
         assert on_loop == [False]
 
     def test_ws_auth_verifies_token_off_the_event_loop(
-        self, clerk_env, rsa_keypair, monkeypatch, tmp_path
+        self, clerk_env, rsa_keypair, monkeypatch, temp_db
     ):
-        import asyncio
         import json as _json
         from unittest.mock import MagicMock
 
-        import api.db as db_module
         from fastapi.testclient import TestClient
         from api.main import app
         from api.routes import chat
 
-        monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "ws.db")
-        monkeypatch.setattr(db_module, "_db", None)
-        asyncio.run(db_module.init_db())
         monkeypatch.setattr(chat, "create_llm_pair", lambda *a, **k: (MagicMock(), MagicMock()))
         monkeypatch.setattr(
             "agents.graph.analyst_graph.create_sec_qa_agent", lambda *a, **k: MagicMock()
         )
         on_loop = _spy_verification_off_loop(monkeypatch)
         priv, _ = rsa_keypair
-        try:
-            with TestClient(app).websocket_connect("/ws/chat/AAPL") as ws:
-                ws.send_text(_json.dumps({
-                    "type": "auth", "google_api_key": "byok",
-                    "clerk_session_token": _make_token(priv),
-                }))
-                ok = ws.receive_json()
-            assert ok["type"] == "auth_success"
-            assert ok["session_id"]  # verified, signed-in
-            assert on_loop == [False]
-        finally:
-            asyncio.run(db_module.close_db())
+        with TestClient(app).websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(_json.dumps({
+                "type": "auth", "google_api_key": "byok",
+                "clerk_session_token": _make_token(priv),
+            }))
+            ok = ws.receive_json()
+        assert ok["type"] == "auth_success"
+        assert ok["session_id"]  # verified, signed-in
+        assert on_loop == [False]
 
 
 _NON_LENDABLE_PER_PROVIDER = one_per_provider(operator_lendable=False)
@@ -1092,7 +1060,7 @@ class TestFreeTrial:
         assert free_trial_key() == "env-key"
 
     @pytest.mark.eval_unit
-    async def test_env_keys_endpoint_reports_free_trial_to_anon(self, clerk_env, fresh_db, monkeypatch):
+    async def test_env_keys_endpoint_reports_free_trial_to_anon(self, clerk_env, temp_db, monkeypatch):
         # Even though clerk_env gates the ordinary provider booleans away from
         # anon (all False), the free-trial model id is still surfaced — the
         # one deliberate exception to that gate.

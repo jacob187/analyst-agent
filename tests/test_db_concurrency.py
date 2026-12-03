@@ -22,15 +22,6 @@ import api.db as db_module
 USER = "user_concurrency"
 
 
-@pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "concurrency.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield tmp_path / "concurrency.db"
-    await db_module.close_db()
-
-
 async def _long_raw_read(session_id: str) -> int:
     """A reader that keeps a cursor open across awaits between fetches."""
     db = await db_module.get_db()
@@ -47,7 +38,7 @@ async def _long_raw_read(session_id: str) -> int:
 
 @pytest.mark.eval_unit
 class TestConcurrentWritesOnSharedConnection:
-    async def test_interleaved_reads_and_writes_never_fail_a_commit(self, fresh_db):
+    async def test_interleaved_reads_and_writes_never_fail_a_commit(self, temp_db):
         session_id = await db_module.create_session("AAPL", USER)
         n_messages, n_charges, n_reads = 60, 60, 30
 
@@ -74,7 +65,7 @@ class TestConcurrentWritesOnSharedConnection:
 
 @pytest.mark.eval_unit
 class TestFailedWriteLeavesNoPartialRows:
-    async def test_failed_multi_statement_write_is_rolled_back(self, fresh_db):
+    async def test_failed_multi_statement_write_is_rolled_back(self, temp_db):
         """create_session inserts companies + user_companies before sessions. If
         the sessions insert fails, the earlier rows must not ride along on the
         next operation's commit."""
@@ -104,12 +95,9 @@ def _contended_ops(session_id: str) -> list:
 
 @pytest.mark.eval_unit
 class TestLockAcrossEventLoops:
-    def test_contended_ops_work_on_consecutive_loops(self, tmp_path, monkeypatch):
+    def test_contended_ops_work_on_consecutive_loops(self, temp_db_path):
         """The benchmark and the test suite open/close the DB on fresh loops; a
         lock bound to an earlier loop must not break contended use on a new one."""
-        monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "loops.db")
-        monkeypatch.setattr(db_module, "_db", None)
-
         async def run_once() -> tuple[int, int]:
             await db_module.init_db()
             session_id = await db_module.get_or_create_session("AAPL", USER)
@@ -124,12 +112,9 @@ class TestLockAcrossEventLoops:
         assert asyncio.run(run_once()) == (20, 20)
         assert asyncio.run(run_once()) == (40, 40)
 
-    def test_connection_kept_open_across_loops(self, tmp_path, monkeypatch):
+    def test_connection_kept_open_across_loops(self, temp_db_path):
         """Same connection, no close in between: the TestClient-based tests
         init the DB on one loop and serve requests on another."""
-        monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "loops2.db")
-        monkeypatch.setattr(db_module, "_db", None)
-
         async def setup() -> str:
             await db_module.init_db()
             return await db_module.get_or_create_session("AAPL", USER)
@@ -151,7 +136,7 @@ class TestLockAcrossEventLoops:
 
 @pytest.mark.eval_unit
 class TestSpawnWrite:
-    async def test_failed_background_write_is_logged_at_error(self, fresh_db, caplog):
+    async def test_failed_background_write_is_logged_at_error(self, temp_db, caplog):
         db = await db_module.get_db()
         await db.execute("DROP TABLE messages")
         await db.commit()
@@ -174,7 +159,7 @@ class TestSpawnWrite:
         assert not any("never retrieved" in r.getMessage() for r in caplog.records)
         assert db_module._background_writes == set()
 
-    async def test_successful_background_write_logs_nothing(self, fresh_db, caplog):
+    async def test_successful_background_write_logs_nothing(self, temp_db, caplog):
         session_id = await db_module.create_session("AAPL", USER)
         caplog.set_level(logging.WARNING)
         task = db_module.spawn_write(
@@ -197,7 +182,7 @@ def _stored_messages(db_path, session_id: str) -> list[tuple[str]]:
 
 @pytest.mark.eval_unit
 class TestCloseDbDrainsBackgroundWrites:
-    async def test_pending_write_lands_before_close(self, fresh_db):
+    async def test_pending_write_lands_before_close(self, temp_db):
         session_id = await db_module.create_session("AAPL", USER)
         task = db_module.spawn_write(
             db_module.save_message(session_id, "assistant", "last words"),
@@ -208,10 +193,10 @@ class TestCloseDbDrainsBackgroundWrites:
 
         assert task.done() and not task.cancelled()
         assert db_module._db is None
-        assert _stored_messages(fresh_db, session_id) == [("last words",)]
+        assert _stored_messages(temp_db, session_id) == [("last words",)]
 
     async def test_write_past_timeout_does_not_block_close_and_is_logged(
-        self, fresh_db, monkeypatch, caplog
+        self, temp_db, monkeypatch, caplog
     ):
         monkeypatch.setenv("DB_CLOSE_DRAIN_TIMEOUT_SECONDS", "0.2")
         session_id = await db_module.create_session("AAPL", USER)
@@ -239,7 +224,7 @@ class TestCloseDbDrainsBackgroundWrites:
         assert db_module._background_writes == set()
         unfinished = [r.getMessage() for r in caplog.records if r.name == "api.db"]
         assert any("stalled_write" in m and session_id in m for m in unfinished), unfinished
-        assert _stored_messages(fresh_db, session_id) == []
+        assert _stored_messages(temp_db, session_id) == []
 
     @pytest.mark.parametrize("raw", ["soon", "-1", "nan", "inf"])
     def test_invalid_drain_timeout_falls_back_to_default(self, monkeypatch, caplog, raw):
@@ -251,11 +236,9 @@ class TestCloseDbDrainsBackgroundWrites:
         assert db_module._drain_timeout_seconds() == db_module.DEFAULT_DRAIN_TIMEOUT_SECONDS
         assert any("DB_CLOSE_DRAIN_TIMEOUT_SECONDS" in r.getMessage() for r in caplog.records)
 
-    def test_write_bound_to_another_loop_is_skipped(self, tmp_path, monkeypatch):
+    def test_write_bound_to_another_loop_is_skipped(self, temp_db_path, monkeypatch):
         """conftest closes the DB from a fresh loop after TestClient requests ran
         on others; their leftover writes must not be awaited from the wrong loop."""
-        monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "other_loop.db")
-        monkeypatch.setattr(db_module, "_db", None)
         # Long enough that waiting on the foreign task would trip wait_for below.
         monkeypatch.setenv("DB_CLOSE_DRAIN_TIMEOUT_SECONDS", "30")
 

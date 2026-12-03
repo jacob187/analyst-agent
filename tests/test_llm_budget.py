@@ -39,30 +39,20 @@ USER_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 NONE_USED = BudgetUsage(user=0, overall=0)
 
 
-@pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    """Same isolation pattern as tests/test_db.py — fresh SQLite per test."""
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
-
-
 # ---------------------------------------------------------------------------
 # DB primitive
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.eval_unit
-async def test_increment_llm_usage_counts_up(fresh_db):
+async def test_increment_llm_usage_counts_up(temp_db):
     assert await db_module.increment_llm_usage(USER_A) == 1
     assert await db_module.increment_llm_usage(USER_A) == 2
     assert await db_module.increment_llm_usage(USER_A) == 3
 
 
 @pytest.mark.eval_unit
-async def test_increment_llm_usage_isolated_per_user(fresh_db):
+async def test_increment_llm_usage_isolated_per_user(temp_db):
     await db_module.increment_llm_usage(USER_A)
     await db_module.increment_llm_usage(USER_A)
     assert await db_module.increment_llm_usage(USER_B) == 1
@@ -71,7 +61,7 @@ async def test_increment_llm_usage_isolated_per_user(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_increment_llm_usage_adds_an_amount_in_one_update(fresh_db):
+async def test_increment_llm_usage_adds_an_amount_in_one_update(temp_db):
     # A weighted call is charged in one statement, so concurrent callers each
     # see a count that includes their whole charge.
     assert await db_module.increment_llm_usage(USER_A, 3) == 3
@@ -80,7 +70,7 @@ async def test_increment_llm_usage_adds_an_amount_in_one_update(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_concurrent_increments_each_see_their_own_count(fresh_db):
+async def test_concurrent_increments_each_see_their_own_count(temp_db):
     # Parallel planner workers charge the trial search meter at once; each
     # must get a distinct count or two can be refused at the cap boundary.
     counts = await asyncio.gather(*(db_module.increment_llm_usage(USER_A) for _ in range(20)))
@@ -88,12 +78,12 @@ async def test_concurrent_increments_each_see_their_own_count(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_get_llm_usage_zero_for_fresh_user(fresh_db):
+async def test_get_llm_usage_zero_for_fresh_user(temp_db):
     assert await db_module.get_llm_usage(USER_A) == 0
 
 
 @pytest.mark.eval_unit
-async def test_get_llm_usage_rolls_over_next_day(fresh_db, monkeypatch):
+async def test_get_llm_usage_rolls_over_next_day(temp_db, monkeypatch):
     monkeypatch.setattr(db_module, "_today_utc", lambda: "2026-05-17")
     await db_module.increment_llm_usage(USER_A)
     await db_module.increment_llm_usage(USER_A)
@@ -105,7 +95,7 @@ async def test_get_llm_usage_rolls_over_next_day(fresh_db, monkeypatch):
 
 
 @pytest.mark.eval_unit
-async def test_increment_llm_usage_many_returns_each_new_count(fresh_db):
+async def test_increment_llm_usage_many_returns_each_new_count(temp_db):
     assert await db_module.increment_llm_usage_many({USER_A: 3, GLOBAL: 3}) == {USER_A: 3, GLOBAL: 3}
     assert await db_module.increment_llm_usage_many({USER_B: 2, GLOBAL: 2}) == {USER_B: 2, GLOBAL: 5}
 
@@ -122,7 +112,7 @@ async def _refuse_global_row_writes() -> None:
 
 
 @pytest.mark.eval_unit
-async def test_increment_llm_usage_many_commits_all_rows_or_none(fresh_db):
+async def test_increment_llm_usage_many_commits_all_rows_or_none(temp_db):
     assert GLOBAL == "operator:global"  # the trigger below names it
     await _refuse_global_row_writes()
     with pytest.raises(sqlite3.IntegrityError):
@@ -131,7 +121,7 @@ async def test_increment_llm_usage_many_commits_all_rows_or_none(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_a_charge_that_fails_on_the_global_row_leaves_the_user_row_alone(fresh_db):
+async def test_a_charge_that_fails_on_the_global_row_leaves_the_user_row_alone(temp_db):
     # Charged on both rows or neither: the global cap never counts less than
     # the users' rows add up to.
     await _refuse_global_row_writes()
@@ -215,7 +205,7 @@ def test_zero_dispatch_concurrency_falls_back_to_default():
 
 
 @pytest.mark.eval_unit
-async def test_ensure_budget_available_under_limit_returns_usage(fresh_db, monkeypatch):
+async def test_ensure_budget_available_under_limit_returns_usage(temp_db, monkeypatch):
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 2)
     await db_module.increment_llm_usage(USER_A)
     await db_module.increment_llm_usage(GLOBAL, 4)
@@ -226,7 +216,7 @@ async def test_ensure_budget_available_under_limit_returns_usage(fresh_db, monke
 
 
 @pytest.mark.eval_unit
-async def test_ensure_budget_available_refuses_at_limit(fresh_db, monkeypatch):
+async def test_ensure_budget_available_refuses_at_limit(temp_db, monkeypatch):
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 2)
     await db_module.increment_llm_usage(USER_A)
     await db_module.increment_llm_usage(USER_A)
@@ -238,7 +228,7 @@ async def test_ensure_budget_available_refuses_at_limit(fresh_db, monkeypatch):
 
 @pytest.mark.eval_unit
 async def test_ensure_budget_available_refuses_once_everyone_has_spent_the_global_budget(
-    fresh_db, monkeypatch,
+    temp_db, monkeypatch,
 ):
     # Many accounts, each under its own budget, still add up to one cap.
     monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 3)
@@ -250,7 +240,7 @@ async def test_ensure_budget_available_refuses_once_everyone_has_spent_the_globa
 
 
 @pytest.mark.eval_unit
-async def test_zero_global_budget_lends_nothing(fresh_db, monkeypatch):
+async def test_zero_global_budget_lends_nothing(temp_db, monkeypatch):
     # 0 means no operator-paid calls at all, as LLM_DAILY_BUDGET=0 does.
     monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 0)
     with pytest.raises(LLMGlobalBudgetExceeded):
@@ -258,7 +248,7 @@ async def test_zero_global_budget_lends_nothing(fresh_db, monkeypatch):
 
 
 @pytest.mark.eval_unit
-async def test_ensure_budget_available_anonymous_is_noop(fresh_db, monkeypatch):
+async def test_ensure_budget_available_anonymous_is_noop(temp_db, monkeypatch):
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 0)
     monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 0)
     assert await ensure_budget_available(None) == BudgetUsage(user=0, overall=0)
@@ -292,7 +282,7 @@ def test_user_daily_budget_is_capped_at_a_share_of_the_pool(monkeypatch, daily, 
 
 
 @pytest.mark.eval_unit
-async def test_ensure_budget_available_refuses_a_user_at_their_share_of_the_pool(fresh_db, monkeypatch):
+async def test_ensure_budget_available_refuses_a_user_at_their_share_of_the_pool(temp_db, monkeypatch):
     # Under LLM_DAILY_BUDGET, but at 5% of a 100-unit pool: refused as the
     # user's own budget (not everyone's), and another user is unaffected.
     _share_of_pool(monkeypatch, daily=350, pool=100, share=0.05)
@@ -315,7 +305,7 @@ def _fake_llm():
 
 
 @pytest.mark.eval_unit
-async def test_charger_counts_concurrent_calls_on_the_loop(fresh_db):
+async def test_charger_counts_concurrent_calls_on_the_loop(temp_db):
     llm = _fake_llm()
     charger = LLMCallCharger(USER_A, used=NONE_USED)
     config = {"callbacks": [charger]}
@@ -325,7 +315,7 @@ async def test_charger_counts_concurrent_calls_on_the_loop(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_charger_counts_calls_made_from_worker_threads(fresh_db):
+async def test_charger_counts_calls_made_from_worker_threads(temp_db):
     # Graph nodes run sync LLM calls via asyncio.to_thread and inherit the
     # run's callbacks through contextvars; those charges must land on the
     # owning loop's DB connection.
@@ -343,7 +333,7 @@ async def test_charger_counts_calls_made_from_worker_threads(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_charger_charges_nothing_when_no_llm_runs(fresh_db):
+async def test_charger_charges_nothing_when_no_llm_runs(temp_db):
     charger = LLMCallCharger(USER_A, used=NONE_USED)
     await RunnableLambda(lambda x: x).ainvoke("q", config={"callbacks": [charger]})
     assert await charger.settle() == 0
@@ -351,7 +341,7 @@ async def test_charger_charges_nothing_when_no_llm_runs(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_charger_stops_an_on_loop_run_once_the_budget_is_spent(fresh_db, monkeypatch):
+async def test_charger_stops_an_on_loop_run_once_the_budget_is_spent(temp_db, monkeypatch):
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 2)
     await db_module.increment_llm_usage(USER_A)
     llm = _fake_llm()
@@ -367,7 +357,7 @@ async def test_charger_stops_an_on_loop_run_once_the_budget_is_spent(fresh_db, m
 
 
 @pytest.mark.eval_unit
-async def test_charger_stops_a_worker_thread_call_once_the_budget_is_spent(fresh_db, monkeypatch):
+async def test_charger_stops_a_worker_thread_call_once_the_budget_is_spent(temp_db, monkeypatch):
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 1)
     llm = _fake_llm()
     charger = LLMCallCharger(USER_A, used=NONE_USED)
@@ -382,7 +372,7 @@ async def test_charger_stops_a_worker_thread_call_once_the_budget_is_spent(fresh
 
 
 @pytest.mark.eval_unit
-async def test_charger_learns_of_other_runs_charges(fresh_db, monkeypatch):
+async def test_charger_learns_of_other_runs_charges(temp_db, monkeypatch):
     # Admitted at 0, but another request spends 2 units meanwhile: this run's
     # own charge returns the true count, and its next call is refused.
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
@@ -400,7 +390,7 @@ async def test_charger_learns_of_other_runs_charges(fresh_db, monkeypatch):
 
 
 @pytest.mark.eval_unit
-async def test_concurrent_runs_overshoot_by_at_most_their_in_flight_calls(fresh_db, monkeypatch):
+async def test_concurrent_runs_overshoot_by_at_most_their_in_flight_calls(temp_db, monkeypatch):
     # Two requests admitted at budget - 1 each start one call before either
     # charge lands: both run (the bound is the calls in flight), then both
     # runs are stopped.
@@ -419,7 +409,7 @@ async def test_concurrent_runs_overshoot_by_at_most_their_in_flight_calls(fresh_
 
 
 @pytest.mark.eval_unit
-async def test_every_users_charges_add_to_the_global_usage(fresh_db):
+async def test_every_users_charges_add_to_the_global_usage(temp_db):
     llm = _fake_llm()
     for user in (USER_A, USER_B):
         charger = LLMCallCharger(user, used=await ensure_budget_available(user))
@@ -432,7 +422,7 @@ async def test_every_users_charges_add_to_the_global_usage(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_charger_stops_a_user_at_their_share_of_the_pool(fresh_db, monkeypatch):
+async def test_charger_stops_a_user_at_their_share_of_the_pool(temp_db, monkeypatch):
     # Draining a 10-unit pool at a 0.5 share takes two accounts: the first
     # is stopped at 5 units, the second still runs.
     _share_of_pool(monkeypatch, daily=350, pool=10, share=0.5)
@@ -453,7 +443,7 @@ async def test_charger_stops_a_user_at_their_share_of_the_pool(fresh_db, monkeyp
 
 
 @pytest.mark.eval_unit
-async def test_charger_stops_a_run_once_the_global_budget_is_spent(fresh_db, monkeypatch):
+async def test_charger_stops_a_run_once_the_global_budget_is_spent(temp_db, monkeypatch):
     # USER_B is far under their own budget; everyone else's usage stops them.
     # A share of 1 lets one user spend the whole (tiny) pool.
     _share_of_pool(monkeypatch, daily=350, pool=3, share=1.0)
@@ -472,7 +462,7 @@ async def test_charger_stops_a_run_once_the_global_budget_is_spent(fresh_db, mon
 
 
 @pytest.mark.eval_unit
-async def test_charger_learns_of_other_users_global_charges(fresh_db, monkeypatch):
+async def test_charger_learns_of_other_users_global_charges(temp_db, monkeypatch):
     _share_of_pool(monkeypatch, daily=350, pool=3, share=1.0)
     llm = _fake_llm()
     charger = LLMCallCharger(USER_A, used=await ensure_budget_available(USER_A))
@@ -487,12 +477,10 @@ async def test_charger_learns_of_other_users_global_charges(fresh_db, monkeypatc
 
 
 @pytest.mark.eval_unit
-def test_sync_call_on_the_loop_thread_does_not_deadlock(tmp_path, monkeypatch):
+def test_sync_call_on_the_loop_thread_does_not_deadlock(temp_db_path):
     """A sync `invoke` made on the loop thread itself (blocking the loop) fires
     the callback there; the charger must not wait on the loop it is blocking.
     Run in a daemon thread so a regression fails the join, not the suite."""
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "loop.db")
-    monkeypatch.setattr(db_module, "_db", None)
     result: dict[str, int] = {}
 
     async def main():
@@ -513,7 +501,7 @@ def test_sync_call_on_the_loop_thread_does_not_deadlock(tmp_path, monkeypatch):
 
 
 @pytest.mark.eval_unit
-async def test_charge_failing_after_settle_is_logged(fresh_db, monkeypatch, caplog):
+async def test_charge_failing_after_settle_is_logged(temp_db, monkeypatch, caplog):
     """A call that starts after the route settled (a briefing thread still
     running past its 504) is charged by a task nobody awaits; if that charge
     fails it must still be logged."""
@@ -592,7 +580,7 @@ def test_unknown_or_unpriced_model_costs_one_unit_with_a_warning(caplog):
 
 
 @pytest.mark.eval_unit
-async def test_charger_weights_each_call_by_the_called_models_price(fresh_db):
+async def test_charger_weights_each_call_by_the_called_models_price(temp_db):
     model = pricier_lendable_model()
     llm = _named_llm(model.id)
     charger = LLMCallCharger(USER_A, used=NONE_USED)
@@ -603,7 +591,7 @@ async def test_charger_weights_each_call_by_the_called_models_price(fresh_db):
 
 
 @pytest.mark.eval_unit
-async def test_charger_refuses_a_call_the_budget_cannot_cover(fresh_db, monkeypatch):
+async def test_charger_refuses_a_call_the_budget_cannot_cover(temp_db, monkeypatch):
     """With fewer units left than a pricey call costs, that call is refused,
     while a default-model call still fits."""
     model = pricier_lendable_model()

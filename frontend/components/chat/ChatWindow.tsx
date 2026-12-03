@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ChatMessage } from "./ChatMessage";
 import { useWebSocket } from "@/hooks/useWebSocket";
+import { describeUsage, useUsage } from "@/hooks/useUsage";
 import { cn } from "@/lib/utils";
 import type { ApiKeys } from "@/types";
 
@@ -40,15 +41,27 @@ const DEMO_PROMPTS = [
   },
 ];
 
+// Within this many px of the bottom counts as "reading the latest text".
+const STICK_TO_BOTTOM_PX = 80;
+
 interface ChatWindowProps {
   ticker: string;
   keys: ApiKeys;
   initialSessionId?: string;
+  /** The user's own key pays for the selected model, so the shared allowance doesn't apply. */
+  usingOwnKey?: boolean;
 }
 
-export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) {
+export function ChatWindow({
+  ticker,
+  keys,
+  initialSessionId,
+  usingOwnKey = false,
+}: ChatWindowProps) {
   const [input, setInput] = useState("");
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRootRef = useRef<HTMLDivElement>(null);
+  // Whether the user is parked at the bottom; only then do new tokens follow.
+  const stickToBottomRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -59,19 +72,48 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
   }, [input]);
 
   // History loading is handled inside the hook — no callback needed here
-  const { messages, status, sendMessage, freeTrial, authFailed } = useWebSocket({
-    ticker,
-    keys,
-    sessionId: initialSessionId,
-  });
+  const { messages, status, sendMessage, freeTrial, authFailed, completedAnswers } =
+    useWebSocket({
+      ticker,
+      keys,
+      sessionId: initialSessionId,
+    });
+
+  const usage = useUsage(completedAnswers, !usingOwnKey);
+  const usageNotice = usage ? describeUsage(usage) : null;
+
+  // Radix doesn't expose the viewport ref; find it from the root. Scrolling the
+  // viewport directly (not scrollIntoView) keeps the page itself still.
+  function getViewport(): HTMLElement | null {
+    return (
+      scrollRootRef.current?.querySelector<HTMLElement>(
+        "[data-radix-scroll-area-viewport]"
+      ) ?? null
+    );
+  }
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const viewport = getViewport();
+    if (!viewport) return;
+    const onScroll = () => {
+      stickToBottomRef.current =
+        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <
+        STICK_TO_BOTTOM_PX;
+    };
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    return () => viewport.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const viewport = getViewport();
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
   }, [messages]);
 
   function handleSend() {
     const text = input.trim();
     if (!text || status !== "connected") return;
+    stickToBottomRef.current = true;
     sendMessage(text);
     setInput("");
   }
@@ -86,12 +128,13 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
   const statusColor = {
     connecting: "text-yellow-500",
     connected: "text-primary",
+    reconnecting: "text-yellow-500",
     disconnected: "text-muted-foreground",
     error: "text-destructive",
   }[status];
 
   const StatusIcon =
-    status === "connecting" ? Loader2 : status === "connected" ? Wifi : WifiOff;
+    status === "connecting" || status === "reconnecting" ? Loader2 : status === "connected" ? Wifi : WifiOff;
 
   return (
     <div className="flex h-full flex-col rounded-xl border border-border/60 bg-card overflow-hidden">
@@ -103,9 +146,15 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
         </div>
         <div className={cn("flex items-center gap-1.5 text-xs", statusColor)}>
           <StatusIcon
-            className={cn("h-3.5 w-3.5", status === "connecting" && "animate-spin")}
+            className={cn(
+              "h-3.5 w-3.5",
+              (status === "connecting" || status === "reconnecting") &&
+                "animate-spin"
+            )}
           />
-          <span className="capitalize">{status}</span>
+          <span className="capitalize">
+            {status === "reconnecting" ? "Reconnecting…" : status}
+          </span>
         </div>
       </div>
 
@@ -127,7 +176,7 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
       )}
 
       {/* Messages */}
-      <ScrollArea className="flex-1 p-4">
+      <ScrollArea ref={scrollRootRef} className="flex-1 p-4">
         {messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center py-12 text-center">
             <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-primary/10">
@@ -155,7 +204,6 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
             {messages.map((msg) => (
               <ChatMessage key={msg.id} message={msg} />
             ))}
-            <div ref={bottomRef} />
           </div>
         )}
       </ScrollArea>
@@ -173,6 +221,8 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
                 ? "Ask about this company…"
                 : status === "connecting"
                 ? "Connecting…"
+                : status === "reconnecting"
+                ? "Reconnecting…"
                 : "Disconnected"
             }
             disabled={status !== "connected"}
@@ -189,6 +239,25 @@ export function ChatWindow({ ticker, keys, initialSessionId }: ChatWindowProps) 
             <Send className="h-3.5 w-3.5" />
           </Button>
         </div>
+        {usageNotice && (
+          <p
+            className={cn(
+              "mt-1.5 text-center text-[11px] text-muted-foreground",
+              usageNotice.kind === "exhausted" && "text-foreground"
+            )}
+          >
+            {usageNotice.kind === "exhausted" ? (
+              <>
+                Today&apos;s free allowance is used up — add your own key in{" "}
+                <a href="/settings" className="underline hover:text-primary">
+                  Settings
+                </a>
+              </>
+            ) : (
+              usageNotice.text
+            )}
+          </p>
+        )}
         <p className="mt-1.5 text-center text-[10px] text-muted-foreground">
           Enter to send · Shift+Enter for newline
         </p>

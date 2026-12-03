@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from agents.verification.figures import CONCEPTS
 from api.validators import TICKER_RE
 from evals.benchmark.common import BenchmarkError
 
@@ -25,11 +26,58 @@ CATEGORIES: tuple[str, ...] = Category.__args__  # type: ignore[attr-defined]
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
+# An XBRL concept name as edgartools reports it: ``us-gaap_Assets``.
+_CONCEPT_NAME_RE = re.compile(r"[a-z][a-z0-9-]*_[A-Za-z][A-Za-z0-9]*")
+_FISCAL_YEAR_RE = re.compile(r"FY\d{4}")
+LATEST_FY = "latest_fy"
+
+
+class Expected(BaseModel):
+    """A figure the answer must state, resolved from XBRL when the run is scored.
+
+    ``concept`` is a synonym key of the figure checker (``revenue``,
+    ``net_income``, ``total_assets``, ...) or an XBRL concept name
+    (``us-gaap_Assets``). ``fiscal_period`` is ``latest_fy`` (the newest fiscal
+    year the ``form`` filing covers) or ``FY2025``. The value is never stored
+    here: it is read from the filing at run time, so it cannot go stale.
+    """
+
+    concept: str
+    fiscal_period: str
+    form: Literal["10-K", "10-Q"]
+
+    model_config = {"extra": "forbid"}
+
+    @field_validator("concept")
+    @classmethod
+    def _known_concept(cls, v: str) -> str:
+        if v not in CONCEPTS and not _CONCEPT_NAME_RE.fullmatch(v):
+            raise ValueError(
+                f"concept {v!r} is neither a figure-checker key ({', '.join(sorted(CONCEPTS))}) "
+                "nor an XBRL concept name like us-gaap_Assets"
+            )
+        return v
+
+    @field_validator("fiscal_period")
+    @classmethod
+    def _period_shape(cls, v: str) -> str:
+        if v != LATEST_FY and not _FISCAL_YEAR_RE.fullmatch(v):
+            raise ValueError(f"fiscal_period {v!r} must be {LATEST_FY!r} or a fiscal year like 'FY2025'")
+        return v
+
+    @property
+    def concepts(self) -> tuple[str, ...]:
+        """The XBRL concept names a check on this figure may carry."""
+        return CONCEPTS[self.concept].concepts if self.concept in CONCEPTS else (self.concept,)
+
+
 class Question(BaseModel):
     id: str
     ticker: str
     category: Category
     question: str
+    # Known answers the runner scores deterministically (see ``known_answers``).
+    expected: list[Expected] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod
@@ -52,6 +100,14 @@ class Question(BaseModel):
         v = v.strip()
         if not v:
             raise ValueError("question text is empty")
+        return v
+
+    @field_validator("expected")
+    @classmethod
+    def _expected_unique(cls, v: list[Expected]) -> list[Expected]:
+        keys = [(e.concept, e.fiscal_period, e.form) for e in v]
+        if len(set(keys)) != len(keys):
+            raise ValueError("expected lists the same concept, fiscal_period and form twice")
         return v
 
 

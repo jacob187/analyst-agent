@@ -42,7 +42,7 @@ def test_from_filing_maps_every_field(edgar):
 def test_lazy_fetch_and_refresh_build_the_same_metadata(edgar):
     lazy = SECDataRetrieval(TICKER)
     lazy.get_tenk_filing()
-    refreshed = SECDataRetrieval(TICKER).refresh_latest_filing("10-K")
+    refreshed = SECDataRetrieval(TICKER).refresh_latest_filings(("10-K",))["10-K"]
     assert refreshed.to_dict() == lazy._tenk_metadata.to_dict()
 
 

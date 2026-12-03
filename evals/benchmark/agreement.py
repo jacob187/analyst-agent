@@ -16,6 +16,7 @@ from typing import Any
 from evals.benchmark.common import BenchmarkError, rate
 from evals.benchmark.pricing import cost_text, usage_text
 from evals.benchmark.schemas import Judgement, JudgedQuestion
+from evals.benchmark.summary import judge_usage_block
 
 AGREEMENT_THRESHOLD = 0.85
 GUIDANCE = (
@@ -68,18 +69,6 @@ def _orient(first: Judgement, second: Judgement) -> list[JudgedQuestion]:
         f"second judged {second.a.run_id} (A) vs {second.b.run_id} (B). "
         "Compare judgements of the same two runs."
     )
-
-
-def _judge_block(j: Judgement) -> dict[str, Any]:
-    return {
-        "judge_model": j.judge_model,
-        "seed": j.seed,
-        "cost_usd": j.judge_cost_usd,
-        "input_tokens": j.judge_input_tokens,
-        "output_tokens": j.judge_output_tokens,
-        "calls_without_usage": j.judge_calls_without_usage,
-        "prices_as_of": j.judge_prices_as_of,
-    }
 
 
 def _side(q: JudgedQuestion) -> dict[str, Any]:
@@ -142,8 +131,8 @@ def compare_judgements(first: Judgement, second: Judgement) -> dict[str, Any]:
     rates = [overall["winner_agreement"], *(overall[f]["agreement"] for f in _FLAGS)]
     meets = None if any(r is None for r in rates) else all(r >= AGREEMENT_THRESHOLD for r in rates)
     return {
-        "first_judge": _judge_block(first),
-        "second_judge": _judge_block(second),
+        "first_judge": {**judge_usage_block(first), "seed": first.seed},
+        "second_judge": {**judge_usage_block(second), "seed": second.seed},
         "runs": {"a": first.a.model_dump(), "b": first.b.model_dump()},
         "question_set_hash": first.question_set_hash,
         "questions_in_first": len(first.questions),

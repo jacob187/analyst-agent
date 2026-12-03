@@ -128,6 +128,38 @@ def _close_db_at_session_end(_default_db_guard):
         asyncio.run(db.close_db())
 
 
+@pytest.fixture
+def temp_db_path(tmp_path, monkeypatch):
+    """Point `api.db` at a fresh SQLite file in `tmp_path` without creating it.
+
+    For tests that run the schema setup themselves (the app lifespan, a
+    specific event loop). Yields the path.
+    """
+    from api import db
+
+    path = tmp_path / "test.db"
+    monkeypatch.setattr(db, "DB_PATH", path)
+    monkeypatch.setattr(db, "_db", None)
+    yield path
+
+
+@pytest.fixture
+def temp_db(temp_db_path):
+    """A fresh, schema-initialised SQLite file per test (real DB, no mocks).
+
+    Yields the path. Sync on purpose, so sync tests (TestClient) and async tests
+    share it: each asyncio.run owns its loop, and the connection's worker thread
+    is loop-independent.
+    """
+    import asyncio
+
+    from api import db
+
+    asyncio.run(db.init_db())
+    yield temp_db_path
+    asyncio.run(db.close_db())
+
+
 @pytest.fixture(autouse=True)
 def _reset_rate_limit_state():
     """Clear in-memory rate-limit caches between tests so REST tests that
@@ -159,7 +191,7 @@ def _reset_sec_analysis_caches():
 DATASETS_DIR = Path(__file__).parent / "datasets"
 DEFAULT_TICKER = "AAPL"
 
-# SEC filing tool names (13)
+# SEC filing tool names (15)
 # 8-K analysis is a single dispatcher tool (analyze_latest_8k) that routes
 # internally to earnings or material event analyzers — replaces the older
 # overview / earnings_summary / material_event_summary trio.
@@ -170,6 +202,8 @@ SEC_TOOL_NAMES = {
     "get_mda_summary",
     "get_raw_balance_sheets",
     "get_balance_sheet_summary",
+    "get_income_statement",
+    "get_cash_flow_statement",
     "get_complete_10k_text",
     "get_all_summaries",
     "get_business_overview",
@@ -217,7 +251,8 @@ def _eval_model():
     """The registry model evals run on: `EVAL_MODEL_ID`, else the cheapest
     priced model whose provider has an env key. Skips when there is none."""
     from agents.model_registry import get_all_models, get_model
-    from api.dependencies import PROVIDER_ENV_VARS
+    from api.dependencies import PROVIDER_ENV_VARS, _price_rank
+    from api.llm_concurrency import _blended_price
 
     model_id = os.environ.get("EVAL_MODEL_ID")
     if model_id:
@@ -227,11 +262,11 @@ def _eval_model():
         return model
     runnable = [
         m for m in get_all_models()
-        if m.input_price_per_mtok is not None and os.environ.get(PROVIDER_ENV_VARS[m.provider])
+        if _blended_price(m) is not None and os.environ.get(PROVIDER_ENV_VARS[m.provider])
     ]
     if not runnable:
         pytest.skip("no provider API key set for a priced registry model — skipping LLM-dependent test")
-    return min(runnable, key=lambda m: (m.input_price_per_mtok + m.output_price_per_mtok, m.id))
+    return min(runnable, key=lambda m: (_price_rank(m), m.id))
 
 
 @pytest.fixture(scope="session")
@@ -266,11 +301,11 @@ def llm():
 
 
 @pytest.fixture(scope="session")
-def planner(llm):
-    """QueryPlanner bound to AAPL (no research tools)."""
+def planner(llm, tools):
+    """QueryPlanner bound to AAPL (no research tools), told the tools' arguments."""
     from agents.planner import QueryPlanner
 
-    return QueryPlanner(llm, ticker=DEFAULT_TICKER, has_research_tools=False)
+    return QueryPlanner(llm, ticker=DEFAULT_TICKER, has_research_tools=False, tools=tools)
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +369,7 @@ def router_cases():
 
 @pytest.fixture(scope="session")
 def planner_cases():
-    """Load planner_cases.json — 5 planning test cases."""
+    """Load planner_cases.json — 6 planning test cases."""
     with open(DATASETS_DIR / "planner_cases.json") as f:
         return json.load(f)
 

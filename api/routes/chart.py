@@ -5,20 +5,22 @@ Performance notes:
   The cache stores the full payload (candles + ALL indicators); per-request
   indicator filtering is a cheap dict comprehension after the cache lookup.
 - Candle formatting uses vectorized pandas ops instead of row-by-row iloc.
-- Batch quotes endpoint uses yf.download() for O(1) network calls regardless
-  of ticker count — used by the watchlist page instead of N chart fetches.
+- Batch quotes endpoint fetches live quotes concurrently via the shared
+  `fetch_live_quote` — used by the watchlist page instead of N chart fetches.
 """
 
 import asyncio
 import re
+import weakref
 from enum import Enum
 from typing import Optional
 
 import pandas as pd
-import yfinance as yf
 from cachetools import TTLCache
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
+
+from agents.technical_workflow.get_stock_data import fetch_live_quote
 
 router = APIRouter()
 
@@ -207,18 +209,50 @@ async def get_chart_data(
 # =============================================================================
 # Batch quotes — lightweight endpoint for watchlist price display.
 #
-# Uses yf.download() which batches all tickers into a single Yahoo Finance
-# request, regardless of count. This replaces N individual /stock/{t}/chart
-# calls that each pulled a full year of OHLCV + indicators + patterns just
-# to read a single price number.
-#
-# Cost: ~200-400ms total for up to 10 tickers (vs 500-800ms × N before).
+# Fetches each ticker's quote concurrently via the shared `fetch_live_quote`
+# (the same helper behind the company profile), so watchlist prices always
+# match the company page. This replaces N individual /stock/{t}/chart calls
+# that each pulled a full year of OHLCV + indicators + patterns just to read
+# a single price number.
 # =============================================================================
 
 _TICKER_RE = re.compile(r"^[A-Za-z0-9.\-]{1,10}$")
 
-# Batch quote cache: frozenset(tickers) -> quotes_dict. Bounded by cachetools.
+# Per-ticker quote cache: ticker -> quote dict. Per ticker (not per request set)
+# so requests with different ticker sets share fresh quotes and can't bypass it.
+# Only non-empty quotes are stored, so a failed ticker is retried on the next poll.
 _quotes_cache: TTLCache = TTLCache(maxsize=256, ttl=30)
+
+# Concurrent Yahoo quote fetches across all batch requests. The limit is applied
+# on the event loop before `to_thread`, so waiting requests hold no threads. An
+# asyncio.Semaphore belongs to one loop, so it is created lazily per running loop
+# (the app and the tests use more than one).
+_QUOTE_FETCH_CONCURRENCY = 4
+_quote_fetch_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _quote_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _quote_fetch_slots.get(loop)
+    if slots is None:
+        slots = _quote_fetch_slots[loop] = asyncio.Semaphore(_QUOTE_FETCH_CONCURRENCY)
+    return slots
+
+
+async def _quote_for(ticker: str) -> dict:
+    """Cached quote for one ticker, fetched in a worker thread at most
+    `_QUOTE_FETCH_CONCURRENCY` at a time."""
+    async with _quote_slots():
+        # A request queued behind the limit may find the quote already fetched.
+        cached = _quotes_cache.get(ticker)
+        if cached is not None:
+            return cached
+        quote = await asyncio.to_thread(fetch_live_quote, ticker)
+        if quote:
+            _quotes_cache[ticker] = quote
+        return quote
 
 
 @router.post("/stock/quotes")
@@ -227,8 +261,8 @@ async def get_batch_quotes(data: dict):
 
     Body: {"tickers": ["AAPL", "MSFT", "GOOGL"]}
 
-    Uses yf.download() to fetch all tickers in one network call, then
-    derives price/change/changePercent from the last two trading days.
+    Each quote comes from `fetch_live_quote` (Yahoo's quote endpoint), the
+    same source as the company profile quote.
     """
     tickers_raw = data.get("tickers", [])
     if not isinstance(tickers_raw, list) or len(tickers_raw) == 0:
@@ -236,56 +270,25 @@ async def get_batch_quotes(data: dict):
     if len(tickers_raw) > 10:
         raise HTTPException(status_code=422, detail="Maximum 10 tickers per request")
 
-    tickers = [t.strip().upper() for t in tickers_raw if isinstance(t, str)]
+    tickers = list(dict.fromkeys(t.strip().upper() for t in tickers_raw if isinstance(t, str)))
     for t in tickers:
         if not _TICKER_RE.match(t):
             raise HTTPException(status_code=422, detail=f"Invalid ticker: {t}")
 
-    # Check cache
-    cache_key = frozenset(tickers)
-    cached = _quotes_cache.get(cache_key)
-    if cached is not None:
-        return JSONResponse(
-            content={"quotes": cached},
-            headers={"Cache-Control": "public, max-age=30"},
-        )
+    # Same quote source as the company profile / chart header, fetched
+    # concurrently (<= 10 tickers). Daily bars are NOT used: Yahoo emits a NaN
+    # placeholder bar for the current session, and after dropping it the
+    # "latest" close is the previous session's.
+    # Each fetch is several Yahoo requests, so the fan-out is capped.
+    results = await asyncio.gather(*(_quote_for(t) for t in tickers))
+    quotes: dict[str, dict] = {
+        t: quote for t, quote in zip(tickers, results) if quote
+    }
 
-    # Single yf.download() call for all tickers — one HTTP request to Yahoo
-    # Fetch 5 days to ensure we get at least 2 trading days for change calc
-    df = await asyncio.to_thread(
-        yf.download, tickers, period="5d", interval="1d", progress=False, threads=False
-    )
-
-    quotes: dict[str, dict] = {}
-
-    if df is not None and not df.empty:
-        for ticker in tickers:
-            try:
-                # yf.download returns MultiIndex columns for multiple tickers:
-                # (Price, Ticker) — e.g. ("Close", "AAPL")
-                # For a single ticker it returns flat columns.
-                if len(tickers) == 1:
-                    close_series = df["Close"].dropna()
-                else:
-                    close_series = df["Close"][ticker].dropna()
-
-                if len(close_series) < 1:
-                    continue
-
-                price = round(float(close_series.iloc[-1]), 2)
-                prev_close = round(float(close_series.iloc[-2]), 2) if len(close_series) >= 2 else None
-
-                quote: dict = {"price": price}
-                if prev_close is not None and prev_close != 0:
-                    quote["previousClose"] = prev_close
-                    quote["change"] = round(price - prev_close, 2)
-                    quote["changePercent"] = round((price - prev_close) / prev_close * 100, 2)
-
-                quotes[ticker] = quote
-            except (KeyError, IndexError):
-                continue  # Ticker not found in download results
-
-    _quotes_cache[cache_key] = quotes
+    # A ticker that failed (e.g. Yahoo throttling) isn't cached, so it is
+    # retried on the next poll; the browser must not cache the partial reply.
+    if len(quotes) < len(tickers):
+        return JSONResponse(content={"quotes": quotes}, headers={"Cache-Control": "no-store"})
 
     return JSONResponse(
         content={"quotes": quotes},

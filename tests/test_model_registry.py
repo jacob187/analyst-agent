@@ -18,6 +18,7 @@ from agents.model_registry import (
 )
 from agents.llm_factory import _PROVIDER_KEY_KWARG
 from api.dependencies import _PROVIDER_KEY_FIELDS, PROVIDER_ENV_VARS
+from api.llm_concurrency import _blended_price
 from tests.conftest import flagged_default_model, flagged_free_tier_model, other_model
 
 # Product decisions (which model is the default, the free tier, lendable…)
@@ -155,10 +156,6 @@ _PRICE_KEYS = ("input_price_per_mtok", "output_price_per_mtok", "prices_as_of")
 _MAX_LENDABLE_PRICE_MULTIPLE = 3.0
 
 
-def _blended(model):
-    return model.input_price_per_mtok + model.output_price_per_mtok
-
-
 def _entry(**overrides):
     base = {
         "id": "m1", "provider": "google_genai", "display_name": "M1",
@@ -208,11 +205,12 @@ class TestOperatorLendable:
         # models may be lent: none may cost more than a small multiple of the
         # default model (blended input + output price per Mtok).
         default = flagged_default_model()
-        assert default.input_price_per_mtok is not None, "default model must be priced"
-        ceiling = _MAX_LENDABLE_PRICE_MULTIPLE * _blended(default)
+        base = _blended_price(default)
+        assert base is not None, "default model must be priced"
+        ceiling = _MAX_LENDABLE_PRICE_MULTIPLE * base
         too_pricey = {
-            m.id: _blended(m) for m in get_all_models()
-            if m.operator_lendable and m.input_price_per_mtok is not None and _blended(m) > ceiling
+            m.id: _blended_price(m) for m in get_all_models()
+            if m.operator_lendable and (_blended_price(m) or 0) > ceiling
         }
         assert not too_pricey, f"lendable models above {ceiling:.2f}/Mtok blended: {too_pricey}"
 

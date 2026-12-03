@@ -16,9 +16,13 @@ import contextlib
 import json
 import logging
 import os
+import threading
+from collections import Counter
 from typing import Dict, Any, TypedDict, Annotated, Optional, List, Literal, Generator, Union, Awaitable, Callable, AsyncIterator
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
+from pydantic import BaseModel, ValidationError
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import create_react_agent
@@ -28,7 +32,6 @@ from agents.llm_utils import extract_text, parse_llm_response
 from agents.prompts import (
     SEC_AGENT_SYSTEM_PROMPT,
     SYNTHESIS_SYSTEM_PROMPT,
-    STEP_EXECUTOR_PROMPT,
 )
 from agents.planner import (
     QueryPlanner,
@@ -37,6 +40,9 @@ from agents.planner import (
     AnalysisStep,
     create_planner,
 )
+from agents.sec_workflow import analysis_cache
+from agents.sec_workflow.statement_facts import StatementFact, filing_facts
+from agents.verification import check_figures, company_names, has_candidates
 from api.llm_concurrency import llm_slot
 
 logger = logging.getLogger(__name__)
@@ -57,6 +63,11 @@ LLM_STREAM_MAX_SECONDS = float(os.getenv("LLM_STREAM_MAX_SECONDS", "300"))
 # multi-turn sessions compound their input tokens. The current user message is
 # always preserved (it's the last in `messages`).
 MESSAGES_HISTORY_LIMIT = int(os.getenv("MESSAGES_HISTORY_LIMIT", "30"))
+
+# Ceiling on loading a company's XBRL facts to check an answer's figures
+# (an EDGAR fetch on first use). Past it the answer goes out unchecked. The
+# chat socket takes the next query only once the check is done.
+FIGURE_CHECK_TIMEOUT = float(os.getenv("FIGURE_CHECK_TIMEOUT_SECONDS", "5"))
 
 
 def _truncate_messages(messages: List[BaseMessage], limit: int = MESSAGES_HISTORY_LIMIT) -> List[BaseMessage]:
@@ -212,6 +223,7 @@ class AnalysisState(TypedDict):
 
     # Output
     final_response: str
+    figure_checks: List[dict]  # FigureCheck.to_json() per checked figure
 
 
 def _get_latest_query(messages: List[BaseMessage]) -> str:
@@ -254,8 +266,9 @@ def _create_tools(
 def _build_tools_dict(tools: List[Any]) -> Dict[str, Any]:
     """Convert tools list to name->Tool dict for traced execution.
 
-    Mapping to the Tool object (not ``tool.func``) lets the executor call
-    ``tool.invoke()`` later, which propagates LangChain's tracing contextvars.
+    Mapping to the Tool object (not ``tool.func``) lets the worker call
+    ``await tool.ainvoke(...)`` with the step's planned arguments (see
+    ``_step_tool_input``), which propagates LangChain's tracing contextvars.
     Calling ``tool.func()`` directly bypasses tracing, so per-tool LLM runs
     appear as orphan ``RunnableSequence`` spans in LangSmith and the parent
     chat trace under-counts cost by 5-15x.
@@ -333,16 +346,36 @@ def create_react_node(react_agent: Any):
     return react_node
 
 
+# Failures that cost only the plan: the query is still answerable on the ReAct
+# path. Budget and concurrency refusals are deliberately absent — retrying
+# them on another LLM path would bypass the refusal.
+_PLANNING_FAILURES = (LLMTimeoutError, OutputParserException, ValidationError)
+
+
 def create_planner_node(planner: QueryPlanner):
-    """Create node that generates an execution plan for complex queries."""
+    """Create node that generates an execution plan for complex queries.
+
+    If planning fails (unparseable or invalid plan, timeout, or no plan at
+    all), the query is downgraded to "simple" and `dispatch_steps` routes it
+    to the ReAct agent instead of failing the turn.
+    """
 
     async def planner_node(state: AnalysisState) -> AnalysisState:
         query = _get_latest_query(state["messages"])
 
-        plan = await _run_with_timeout(
-            asyncio.to_thread(planner.create_plan, query),
-            label="create_plan",
-        )
+        try:
+            plan = await _run_with_timeout(
+                asyncio.to_thread(planner.create_plan, query),
+                label="create_plan",
+            )
+            if plan is None:
+                logger.warning("Planner returned no plan, answering with the ReAct agent")
+        except _PLANNING_FAILURES as e:
+            logger.warning("Planning failed, answering with the ReAct agent: %s: %s", type(e).__name__, e)
+            plan = None
+
+        if plan is None:
+            state["query_complexity"] = "simple"
         state["plan"] = plan
         state["step_results"] = {}
 
@@ -381,12 +414,42 @@ def _build_step_result(
     )
 
 
+def _step_tool_input(tool: Any, step: AnalysisStep, user_query: str) -> Union[Dict[str, Any], str]:
+    """The input the worker passes to a planned step's tool.
+
+    The step's planned `args` are validated through the tool's args schema,
+    which maps aliases (`topic` -> `query`) and drops unknown names. A planned
+    value the schema rejects costs only the arguments, not the step: the tool
+    runs with its schema defaults instead. Fallback rule: a tool with a
+    `query` argument that the plan left blank searches the user's question
+    instead of nothing. Other blank arguments take the schema's default (e.g.
+    `get_8k_item` -> Item 2.02). A tool without a Pydantic args schema (a
+    single-input `Tool`) gets the empty string.
+    """
+    schema = getattr(tool, "args_schema", None)
+    if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+        return ""
+    try:
+        args = schema.model_validate(step.args_dict()).model_dump()
+    except ValidationError as e:
+        logger.warning(
+            "Step %s: args %s don't fit tool %s, running it with its defaults: %s",
+            step.id, step.args_dict(), step.tool, e,
+        )
+        args = schema.model_validate({}).model_dump()
+    if "query" in args and not str(args["query"]).strip():
+        args["query"] = user_query
+    return args
+
+
 def create_worker_node(tools_dict: Dict[str, Any]):
     """Create the per-step worker node fanned out via Send.
 
-    The worker receives a Send payload `{"step": AnalysisStep}` and runs the
-    tool referenced by that step. It returns `{"step_results": {step_id: ...}}`,
-    which `merge_step_results` unions into the parent state.
+    The worker receives a Send payload `{"step": AnalysisStep, "query": str}`
+    (the user's question) and runs the tool referenced by that step with the
+    step's planned arguments (see `_step_tool_input`). It returns
+    `{"step_results": {step_id: ...}}`, which `merge_step_results` unions into
+    the parent state.
 
     Async dispatch: the worker is `async def` and calls `tool.ainvoke(...)`.
     Every tool is a `StructuredTool`. The SEC, research and briefing tools
@@ -406,8 +469,10 @@ def create_worker_node(tools_dict: Dict[str, Any]):
             msg = f"Tool '{step.tool}' not found"
             result = _build_step_result(step.tool, f"[ERROR: {msg}]", error=msg)
         else:
+            tool = tools_dict[step.tool]
             try:
-                raw = str(await tools_dict[step.tool].ainvoke(""))
+                tool_input = _step_tool_input(tool, step, payload.get("query", ""))
+                raw = str(await tool.ainvoke(tool_input))
                 result = _build_step_result(step.tool, raw)
             except Exception as e:
                 msg = str(e)
@@ -425,13 +490,21 @@ def dispatch_steps(state: AnalysisState) -> Union[List[Send], List[str]]:
     single LangGraph superstep. The planner emits independent steps in
     practice; ordering is a follow-up if a real query surfaces it.
 
-    If the plan is missing or empty, route directly to the synthesizer so the
-    graph terminates cleanly instead of waiting for workers that never fire.
+    If planning failed, the planner node downgraded the query to "simple":
+    answer it with the ReAct agent. If the plan is otherwise missing or empty,
+    route directly to the synthesizer so the graph terminates cleanly instead
+    of waiting for workers that never fire.
+
+    Each Send also carries the user's question, the worker's fallback search
+    query for a step whose plan left `query` blank.
     """
+    if state.get("query_complexity") == "simple":
+        return ["react_agent"]
     plan = state.get("plan")
     if not plan or not plan.steps:
         return ["synthesizer"]
-    return [Send("worker", {"step": step}) for step in plan.steps]
+    query = _get_latest_query(state.get("messages") or [])
+    return [Send("worker", {"step": step, "query": query}) for step in plan.steps]
 
 
 # Structured fields the reconciler compares across step_results sharing a
@@ -608,6 +681,87 @@ def create_synthesizer_node(llm: BaseChatModel, ticker: str):
     return synthesizer
 
 
+# Per ticker: figure-check fact loads still running after their check timed
+# out. A worker thread can't be cancelled, so a later check of the ticker is
+# skipped instead of stacking another load (and its EDGAR locks) behind it.
+# Threading primitives: loads finish on worker threads, and the API may run
+# more than one event loop.
+_stalled_loads: Counter[str] = Counter()
+_stalled_lock = threading.Lock()
+
+
+class _FactsLoad:
+    """One worker-thread load of a ticker's statement facts and the names
+    that mean the company (``company_names``)."""
+
+    def __init__(self, ticker: str):
+        self.ticker = ticker
+        self.key = ticker.upper()
+        self.done = False
+        self.stalled = False
+
+    def run(self) -> tuple[list[StatementFact], tuple[str, ...]]:
+        try:
+            facts = filing_facts(self.ticker)
+            if not facts:
+                return facts, ()
+            # filing_facts loaded the company (the shared retriever), so its
+            # name costs no EDGAR request.
+            name = analysis_cache.get_retriever(self.ticker).company.name
+            return facts, company_names(self.ticker, name)
+        finally:
+            with _stalled_lock:
+                self.done = True
+                if self.stalled:
+                    _stalled_loads[self.key] -= 1
+                    if _stalled_loads[self.key] <= 0:
+                        del _stalled_loads[self.key]
+
+    def stall(self) -> None:
+        """Its check gave up waiting: until it finishes, checks of the ticker skip."""
+        with _stalled_lock:
+            if not self.done:
+                self.stalled = True
+                _stalled_loads[self.key] += 1
+
+
+def create_verifier_node():
+    """Create the verifier node: checks the answer's dollar figures against
+    the company's XBRL face statements (``check_figures``). No LLM.
+
+    Facts are loaded only when the answer has a figure to check, under
+    ``FIGURE_CHECK_TIMEOUT``, and not while an earlier timed-out load of the
+    ticker is still running. Any failure leaves the answer unchecked
+    (``figure_checks`` empty) rather than failing the turn.
+    """
+
+    async def verifier(state: AnalysisState) -> Dict[str, Any]:
+        # Offsets must index the exact string stream() sends as the response.
+        text = extract_text(state.get("final_response") or "")
+        if not has_candidates(text):
+            return {"figure_checks": []}
+        ticker = state["ticker"]
+        load = _FactsLoad(ticker)
+        with _stalled_lock:
+            stalled = _stalled_loads[load.key] > 0
+        if stalled:
+            logger.info("[%s] figure check skipped: an earlier facts load is still running", ticker)
+            return {"figure_checks": []}
+        try:
+            facts, names = await asyncio.wait_for(
+                asyncio.to_thread(load.run), timeout=FIGURE_CHECK_TIMEOUT
+            )
+            checks = check_figures(text, facts, entity_names=names)
+        except Exception as e:
+            if isinstance(e, TimeoutError):
+                load.stall()
+            logger.warning("[%s] figure check skipped: %s: %s", ticker, type(e).__name__, e)
+            return {"figure_checks": []}
+        return {"figure_checks": [check.to_json() for check in checks]}
+
+    return verifier
+
+
 # =============================================================================
 # Routing Functions
 # =============================================================================
@@ -638,14 +792,18 @@ def create_planning_workflow(
     synthesizer_llm: Optional[BaseChatModel] = None,
     user_id: str | None = None,
     search_budget: Optional[Callable[[], Awaitable[bool]]] = None,
+    tools: Optional[List[Any]] = None,
 ) -> StateGraph:
     """
     Create the unified LangGraph workflow with planning capabilities.
 
+    ``tools`` defaults to ``_create_tools`` for this ticker; callers that need
+    the list too (``create_planning_agent`` counts it) build it and pass it in.
+
     Flow:
     1. Router classifies query complexity
-    2. Simple → ReAct agent → END
-    3. Complex → Planner → dispatch_steps (Send fan-out) → Worker (×N) → Reconciler → Synthesizer → END
+    2. Simple → ReAct agent → Verifier → END
+    3. Complex → Planner → dispatch_steps (Send fan-out) → Worker (×N) → Reconciler → Synthesizer → Verifier → END
 
     Args:
         llm: Main LLM for router, planner, react agent (must NOT have thinking
@@ -657,11 +815,12 @@ def create_planning_workflow(
              Falls back to `llm` if not provided.
     """
     # Create tools and planner
-    tools = _create_tools(ticker, llm, tavily_api_key, user_id=user_id, search_budget=search_budget)
+    if tools is None:
+        tools = _create_tools(ticker, llm, tavily_api_key, user_id=user_id, search_budget=search_budget)
     tools_dict = _build_tools_dict(tools)
     has_research = tavily_api_key is not None
 
-    planner = create_planner(llm, ticker, has_research)
+    planner = create_planner(llm, ticker, has_research, tools=tools)
 
     # Create ReAct agent for simple queries
     system_prompt = SEC_AGENT_SYSTEM_PROMPT.format(ticker=ticker)
@@ -677,25 +836,29 @@ def create_planning_workflow(
     workflow.add_node("worker", create_worker_node(tools_dict))
     workflow.add_node("reconciler", create_reconciler_node())
     workflow.add_node("synthesizer", create_synthesizer_node(synthesizer_llm or llm, ticker))
+    workflow.add_node("verifier", create_verifier_node())
 
     # Set entry point
     workflow.set_entry_point("router")
 
     # Add edges
     workflow.add_conditional_edges("router", route_by_complexity)
-    workflow.add_edge("react_agent", END)
+    workflow.add_edge("react_agent", "verifier")
     # Planner fans out one Send per plan step → worker (parallel within one
     # superstep). If the plan is empty, dispatch_steps routes straight to
-    # synthesizer instead, bypassing the reconciler.
+    # synthesizer instead, bypassing the reconciler; if planning failed, to
+    # the ReAct agent.
     workflow.add_conditional_edges(
-        "planner", dispatch_steps, ["worker", "synthesizer"]
+        "planner", dispatch_steps, ["worker", "synthesizer", "react_agent"]
     )
     # All workers join at the reconciler, then synthesize. The reconciler is
     # pure Python (no LLM) — it groups step_results by filing_ref and emits a
     # structured `conflicts` list for the synthesizer to surface explicitly.
     workflow.add_edge("worker", "reconciler")
     workflow.add_edge("reconciler", "synthesizer")
-    workflow.add_edge("synthesizer", END)
+    workflow.add_edge("synthesizer", "verifier")
+    # Pure Python (no LLM): checks the answer's figures against the filing.
+    workflow.add_edge("verifier", END)
 
     return workflow.compile()
 
@@ -728,9 +891,12 @@ class PlanningAgent:
         self,
         workflow: StateGraph,
         ticker: str,
+        tool_count: Optional[int] = None,
     ):
         self.workflow = workflow
         self.ticker = ticker
+        # How many tools the graph was built with (None when unknown).
+        self.tool_count = tool_count
 
     def _build_initial_state(self, messages: List[BaseMessage]) -> AnalysisState:
         """Build the initial state dict. Shared by invoke() and stream()."""
@@ -743,6 +909,7 @@ class PlanningAgent:
             "step_results": {},
             "conflicts": [],
             "final_response": "",
+            "figure_checks": [],
         }
 
     async def invoke(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
@@ -753,18 +920,20 @@ class PlanningAgent:
             inputs: Dict with "messages" key containing conversation history
 
         Returns:
-            Dict with "messages" key containing updated conversation
+            Dict with "messages" (the updated conversation) and
+            "figure_checks" (the answer's checked figures, as JSON dicts)
         """
         messages = inputs.get("messages", [])
         initial_state = self._build_initial_state(messages)
 
         final_state = await self.workflow.ainvoke(initial_state)
 
+        checks = final_state.get("figure_checks") or []
         response = final_state.get("final_response", "")
         if response:
-            return {"messages": messages + [AIMessage(content=response)]}
+            return {"messages": messages + [AIMessage(content=response)], "figure_checks": checks}
 
-        return {"messages": messages}
+        return {"messages": messages, "figure_checks": checks}
 
     def _worker_tool_events(
         self,
@@ -821,6 +990,12 @@ class PlanningAgent:
         - {"type": "thinking", "message": str}
         - {"type": "token",    "message": str}
         - {"type": "response", "message": str}
+        - {"type": "figure_checks", "checks": [FigureCheck JSON]}: after the
+          response, only when a figure was checked
+
+        The verifier runs after the response is sent, so it gets no "node"
+        event: a status update then would open a new, never-closed bubble in
+        the client.
         """
         messages = inputs.get("messages", [])
         initial_state = self._build_initial_state(messages)
@@ -835,6 +1010,12 @@ class PlanningAgent:
 
             # chunk is {node_name: state_delta}
             for node_name, state_update in chunk.items():
+                if node_name == "verifier":
+                    checks = state_update.get("figure_checks")
+                    if checks:
+                        yield {"type": "figure_checks", "checks": checks}
+                    continue
+
                 yield {
                     "type": "node",
                     "node": node_name,
@@ -881,10 +1062,12 @@ def create_planning_agent(
     Returns:
         PlanningAgent instance with invoke() and stream() methods
     """
+    tools = _create_tools(ticker, llm, tavily_api_key, user_id=user_id, search_budget=search_budget)
     workflow = create_planning_workflow(
-        llm, ticker, tavily_api_key, synthesizer_llm, user_id=user_id, search_budget=search_budget
+        llm, ticker, tavily_api_key, synthesizer_llm,
+        user_id=user_id, search_budget=search_budget, tools=tools,
     )
-    return PlanningAgent(workflow, ticker)
+    return PlanningAgent(workflow, ticker, tool_count=len(tools))
 
 
 # =============================================================================

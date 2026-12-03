@@ -3,10 +3,6 @@ import { NextResponse } from "next/server";
 
 import { AUTH_DISABLED } from "./lib/constants";
 
-// When AUTH_DISABLED, the entire Clerk middleware is bypassed — for
-// self-hosters who don't want a Clerk account. Pair with `DISABLE_AUTH=true`
-// on the backend.
-
 // Progressive auth: most routes are public — signed-out visitors browse, chat
 // (BYOK), and read filings anonymously. The exceptions are the routes whose
 // only content is per-user persisted data: the backend has no anonymous data
@@ -19,6 +15,9 @@ const isProtectedRoute = createRouteMatcher([
   "/session(.*)",
 ]);
 
+// When AUTH_DISABLED, the entire Clerk middleware is bypassed — for
+// self-hosters who don't want a Clerk account. Pair with `DISABLE_AUTH=true`
+// on the backend.
 export default AUTH_DISABLED
   ? () => NextResponse.next()
   : clerkMiddleware(

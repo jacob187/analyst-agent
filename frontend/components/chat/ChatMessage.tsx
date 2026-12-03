@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import { useElapsedSeconds } from "@/hooks/useElapsedSeconds";
 import type { StreamingMessage } from "@/types";
 import { latestThinkingPreview } from "./thinkingPreview";
+import { applyFigureMarks } from "./FigureMarks";
 
 marked.setOptions({ breaks: true });
 
@@ -31,6 +32,15 @@ export function ChatMessage({ message }: ChatMessageProps) {
     // DOMPurify strips all XSS vectors before injection
     contentRef.current.innerHTML = DOMPurify.sanitize(raw);
   }, [message.content, isUser]);
+
+  // ✓/⚠ markers for figures the server checked against the filing. Runs after
+  // the effect above (same commit), so it always annotates the fresh HTML; when
+  // only the checks change it re-annotates in place (applyFigureMarks is idempotent).
+  useEffect(() => {
+    const root = contentRef.current;
+    if (!root || isUser || message.isStreaming || !message.figureChecks) return;
+    applyFigureMarks(root, message.figureChecks, message.content);
+  }, [message.content, message.figureChecks, message.isStreaming, isUser]);
 
   return (
     <div

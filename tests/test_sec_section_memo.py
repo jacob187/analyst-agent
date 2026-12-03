@@ -153,7 +153,7 @@ def test_refresh_to_new_accession_reextracts_from_new_filing(edgar, retriever):
     assert retriever.get_risk_factors_raw("10-Q")["text"] == Q1_RISK
 
     edgar.publish(tenq(Q2, "2026-05-01", Q2_RISK))
-    meta = retriever.refresh_latest_filing("10-Q")
+    meta = retriever.refresh_latest_filings(("10-Q",))["10-Q"]
     memo_keys = list(retriever.__dict__["_memo_state"].flights)
     assert not [k for k in memo_keys if k[1] == Q1], "old filing's extractions kept after refresh"
     result = retriever.get_risk_factors_raw("10-Q")
@@ -170,7 +170,7 @@ def test_refresh_with_same_accession_keeps_the_memo(edgar, retriever):
     report = _latest(edgar, "10-Q").report
     retriever.get_risk_factors_raw("10-Q")
 
-    retriever.refresh_latest_filing("10-Q")
+    retriever.refresh_latest_filings(("10-Q",))["10-Q"]
     result = retriever.get_risk_factors_raw("10-Q")
 
     assert result["text"] == Q1_RISK

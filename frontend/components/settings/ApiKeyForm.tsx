@@ -14,8 +14,9 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
+  PROVIDER_ENV_FLAG,
   PROVIDER_KEY_FIELD,
-  modelHasKey,
+  needsOwnKey,
   operatorModelIds,
   useApiKeys,
 } from "@/hooks/useApiKeys";
@@ -56,10 +57,9 @@ export function ApiKeyForm() {
   // Which models the server's keys pay for comes from the server
   // (`operator_models`); signed-in users on a hosted deploy need their own key
   // for any other model. Self-host (auth disabled) uses the server's keys.
-  const enforcesOwnKey = !!isSignedIn && !AUTH_DISABLED && !!envKeys;
   const operatorModels = envKeys ? operatorModelIds(envKeys, models) : new Set<string>();
-  const needsOwnKey = (m: Model) =>
-    enforcesOwnKey && !modelHasKey(m, draft, operatorModels);
+  const needsKey = (m: Model) =>
+    needsOwnKey(m, draft, envKeys, operatorModels, !!isSignedIn);
   // Only an explicit choice is held to its own key: with "Default model" the
   // backend runs whichever model a key can run.
   const selectedModel = models.find((m) => m.id === draft.model_id);
@@ -79,15 +79,19 @@ export function ApiKeyForm() {
         <CardContent className="space-y-4">
           {providers.map((provider) => {
             const field = keyField[provider];
-            const hasEnv = envKeys?.[provider === "google_genai" ? "google" : provider] ?? false;
+            const hasEnv = envKeys?.[PROVIDER_ENV_FLAG[provider]] ?? false;
             return (
               <div key={provider} className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <Label htmlFor={field}>{PROVIDER_LABELS[provider]}</Label>
                   {hasEnv && (
-                    <Badge variant="secondary" className="text-xs">
+                    <Badge
+                      variant="secondary"
+                      className="text-xs"
+                      title={AUTH_DISABLED ? undefined : "Free daily allowance applies"}
+                    >
                       <CheckCircle2 className="mr-1 h-3 w-3 text-primary" />
-                      Set on server
+                      Set on server{!AUTH_DISABLED && " · limited daily"}
                     </Badge>
                   )}
                 </div>
@@ -130,9 +134,13 @@ export function ApiKeyForm() {
             <div className="flex items-center justify-between">
               <Label htmlFor="tavily_api_key">Tavily API Key</Label>
               {envKeys?.tavily && (
-                <Badge variant="secondary" className="text-xs">
+                <Badge
+                  variant="secondary"
+                  className="text-xs"
+                  title={AUTH_DISABLED ? undefined : "Free daily allowance applies"}
+                >
                   <CheckCircle2 className="mr-1 h-3 w-3 text-primary" />
-                  Set on server
+                  Set on server{!AUTH_DISABLED && " · limited daily"}
                 </Badge>
               )}
             </div>
@@ -161,13 +169,13 @@ export function ApiKeyForm() {
                     {m.display_name}
                     {m.default ? " (default)" : ""}
                     {m.thinking_capable ? " ✦" : ""}
-                    {needsOwnKey(m) ? " — your key required" : ""}
+                    {needsKey(m) ? " — your key required" : ""}
                   </option>
                 ))}
               </select>
               <div className="flex flex-wrap items-center gap-2">
                 <p className="text-xs text-muted-foreground">✦ = supports extended thinking</p>
-                {selectedModel && needsOwnKey(selectedModel) && (
+                {selectedModel && needsKey(selectedModel) && (
                   <Badge variant="outline" className="text-xs">
                     <KeyRound className="mr-1 h-3 w-3" />
                     Your {PROVIDER_LABELS[selectedModel.provider]} key required

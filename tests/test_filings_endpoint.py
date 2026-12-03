@@ -1,21 +1,24 @@
 """Tests for the /api/company/{ticker}/filings endpoint.
 
-Mocks SEC data retrieval and the DB layer so tests run without network
-access; analyses run through the real SECDocumentProcessor against a fake
-chat model at the `create_llm` boundary (tests/sec_fakes.py). The endpoint's
-sharing of the analysis cache and freshness check with chat is covered
-against a real temp DB in tests/test_analysis_cache.py.
+Runs the real retriever, analysis cache and SECDocumentProcessor against an
+in-memory EDGAR and a fake chat model at the `create_llm` boundary
+(tests/sec_fakes.py), with a real temp SQLite DB. The endpoint's sharing of
+the analysis cache and freshness check with chat is covered in
+tests/test_analysis_cache.py.
 """
 
+import asyncio
 import json
+from dataclasses import dataclass
+from unittest.mock import patch
 
 import pytest
-from unittest.mock import patch, MagicMock, AsyncMock
 from fastapi.testclient import TestClient
 
+import api.db as db_module
 from api.main import app
 from tests.conftest import llm_usage, model_where, models_where
-from tests.sec_fakes import CountingChatModel
+from tests.sec_fakes import CountingChatModel, FakeEdgar, eightk, tenk, tenq
 from tests.test_dependencies import (  # noqa: F401  (clerk_env / rsa_keypair are fixtures)
     TEST_SUB,
     _make_token,
@@ -70,106 +73,90 @@ _MOCK_RISK_ANALYSIS = {
 }
 
 
-# ── Fixture: SEC retrieval + DB mocked, LLM faked at its boundary ──────────
+# ── Fixture: in-memory EDGAR + real temp DB, LLM faked at its boundary ─────
 
-def _found(text):
-    return {"text": text, "metadata": _MOCK_TENK_METADATA, "found": True}
+# The cache key's form for each analysis type a planned section can have.
+_CACHE_FORM = {
+    "risk_10k": "10-K", "mda_10k": "10-K", "balance": "10-K", "business": "10-K",
+    "cybersecurity": "10-K", "legal": "10-K", "market_risk": "10-K",
+    "income_stmt": "10-K", "cashflow": "10-K",
+    "risk_10q": "10-Q", "mda_10q": "10-Q",
+    "earnings": "8-K", "event": "8-K",
+}
+_ACCESSION = {
+    "10-K": _MOCK_TENK_METADATA["accession"],
+    "10-Q": _MOCK_TENQ_METADATA["accession"],
+    "8-K": _MOCK_8K_METADATA["accession"],
+}
+_EVERYTHING = set(_CACHE_FORM)
 
 
-_STATEMENT = {"columns": ["2025-09-30"], "index": ["Revenue"], "data": [[391_035]]}
+@dataclass
+class FilingsEnv:
+    """A filer in an in-memory EDGAR (`edgar`, newest-first per form), the fake
+    chat model analyses run on (`llm`), and the real analysis cache."""
+
+    edgar: FakeEdgar
+    llm: CountingChatModel
+
+    def report(self, form):
+        """The edgartools-shaped report the latest `form` filing parses into."""
+        return self.edgar.filings[form][0].report
+
+    def cache(self, analyses, payload=None, ticker="AAPL"):
+        """Put an analysis in the real cache for each type in `analyses`,
+        keyed by the latest filing of its form."""
+        text = json.dumps(payload if payload is not None else _MOCK_RISK_ANALYSIS)
+        for atype in analyses:
+            form = _CACHE_FORM[atype]
+            asyncio.run(db_module.save_filing_analysis(ticker, form, _ACCESSION[form], atype, text))
+
+    def cached(self, ticker="AAPL"):
+        """The analysis types currently in the real cache."""
+        return {
+            atype for atype, form in _CACHE_FORM.items()
+            if asyncio.run(db_module.get_filing_analysis(ticker, form, _ACCESSION[form], atype))
+        }
+
+    def replace(self, filing):
+        """Make `filing` the only one of its form."""
+        self.edgar.filings[filing.form] = [filing]
+
+
+def _tenk_filing(**kwargs):
+    return tenk(
+        _ACCESSION["10-K"], _MOCK_TENK_METADATA["filing_date"], "10-K risk: supply chain.", **kwargs
+    )
+
+
+def _event_8k(item_text="Departure of CEO; appointment of interim CEO."):
+    return eightk(_ACCESSION["8-K"], _MOCK_8K_METADATA["filing_date"], earnings=False, item_text=item_text)
 
 
 @pytest.fixture
-def mock_filings_deps():
-    """Patch SEC retrieval and the DB; `create_llm` returns a fake chat model
-    (yielded as "llm") that answers every analysis the real processor asks."""
-    # Mock the FilingMetadata objects used inside _fetch_filing_data
-    mock_tenk_meta = MagicMock()
-    mock_tenk_meta.to_dict.return_value = _MOCK_TENK_METADATA
-    mock_tenk_meta.cik = "320193"
-    mock_tenk_meta.accession = "0000320193-24-000123"
-
-    mock_tenq_meta = MagicMock()
-    mock_tenq_meta.to_dict.return_value = _MOCK_TENQ_METADATA
-    mock_tenq_meta.cik = "320193"
-    mock_tenq_meta.accession = "0000320193-25-000456"
-
-    mock_8k_meta = MagicMock()
-    mock_8k_meta.to_dict.return_value = _MOCK_8K_METADATA
-    mock_8k_meta.cik = "320193"
-    mock_8k_meta.accession = "0000320193-26-000789"
+def filings_env(temp_db, monkeypatch):
+    """A filer with every section (10-K with the conditional ones, 10-Q, an
+    earnings 8-K), an empty cache, and `create_llm` returning a fake chat
+    model that answers every analysis the real processor asks."""
+    monkeypatch.delenv("FILING_FRESHNESS_TTL_SECONDS", raising=False)
+    edgar = FakeEdgar()
+    edgar.publish(_tenk_filing(conditional=True))
+    edgar.publish(tenq(
+        _ACCESSION["10-Q"], _MOCK_TENQ_METADATA["filing_date"], "10-Q risk: new tariffs.",
+    ))
+    edgar.publish(eightk(_ACCESSION["8-K"], _MOCK_8K_METADATA["filing_date"], earnings=True))
+    edgar.install(monkeypatch)
 
     llm = CountingChatModel()
-    with (
-        patch("agents.sec_workflow.get_SEC_data.SECDataRetrieval") as MockSEC,
-        patch("agents.llm_factory.create_llm", return_value=llm),
-        patch("api.db.get_filing_analysis", new_callable=AsyncMock) as mock_get_cache,
-        patch("api.db.save_filing_analysis", new_callable=AsyncMock) as mock_save_cache,
-    ):
-        # SEC retriever instance
-        sec_instance = MagicMock()
-        sec_instance._tenk_metadata = mock_tenk_meta
-        sec_instance._tenq_metadata = mock_tenq_meta
-        sec_instance._eightk_metadata = mock_8k_meta
-        sec_instance.get_tenk_filing.return_value = MagicMock()
-        sec_instance.get_tenq_filing.return_value = MagicMock()
-        # Like the real getters, a section reports the filing it was read from.
-        form_metadata = {"10-K": _MOCK_TENK_METADATA, "10-Q": _MOCK_TENQ_METADATA}
-        sec_instance.get_risk_factors_raw.side_effect = lambda form="10-K": {
-            "text": "Risk factor text...", "metadata": form_metadata[form], "found": True,
-        }
-        sec_instance.get_mda_raw.side_effect = lambda form="10-K": {
-            "text": "MD&A text...", "metadata": form_metadata[form], "found": True,
-        }
-        sec_instance.balance_sheet_text.return_value = ("Balance sheet text", mock_tenk_meta)
-        # The pinned 8-K (`latest_8k`) answers with the same 8-K getters.
-        sec_instance.latest_8k.return_value = sec_instance
-        sec_instance.get_8k_overview.return_value = {
-            "found": True,
-            "has_earnings": True,
-            "items": ["2.02"],
-            "content_type": "earnings",
-            "is_amendment": False,
-            "has_press_release": True,
-            "date_of_report": "2026-01-30",
-            "context": "Q1 2026 earnings context",
-            "metadata": _MOCK_8K_METADATA,
-        }
-        sec_instance.get_8k_item.return_value = {
-            "text": "Item text...", "metadata": _MOCK_8K_METADATA, "found": True,
-        }
-        sec_instance.get_earnings_data.return_value = {
-            "has_earnings": True,
-            "context": "Q1 2026 earnings context",
-            "detected_scale": "millions",
-            "metadata": _MOCK_8K_METADATA,
-        }
-        # Conditional 10-K sections (Item 1/1C/3/7A) and XBRL statements.
-        sec_instance.get_business_raw.return_value = _found("Item 1 business text")
-        sec_instance.get_cybersecurity_raw.return_value = _found("Item 1C cybersecurity text")
-        sec_instance.get_legal_proceedings_raw.return_value = _found("Item 3 legal text")
-        sec_instance.get_market_risk_raw.return_value = _found("Item 7A market risk text")
-        sec_instance.get_income_statement.return_value = _STATEMENT
-        sec_instance.get_cashflow_statement.return_value = _STATEMENT
-        MockSEC.return_value = sec_instance
-
-        # DB cache — default to cache miss (None)
-        mock_get_cache.return_value = None
-        mock_save_cache.return_value = "analysis-id-123"
-
-        yield {
-            "sec": sec_instance,
-            "llm": llm,
-            "get_cache": mock_get_cache,
-            "save_cache": mock_save_cache,
-        }
+    monkeypatch.setattr("agents.llm_factory.create_llm", lambda *a, **k: llm)
+    return FilingsEnv(edgar, llm)
 
 
 # ── Happy path ─────────────────────────────────────────────────────────────
 
 
 class TestFilingsEndpointSuccess:
-    def test_returns_200_with_all_sections(self, client, mock_filings_deps):
+    def test_returns_200_with_all_sections(self, client, filings_env):
         resp = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -181,7 +168,7 @@ class TestFilingsEndpointSuccess:
         assert "tenq" in data
         assert "eightk" in data
 
-    def test_tenk_has_all_analysis_types(self, client, mock_filings_deps):
+    def test_tenk_has_all_analysis_types(self, client, filings_env):
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -193,7 +180,7 @@ class TestFilingsEndpointSuccess:
         assert "balance" in tenk
         assert tenk["risk_10k"]["key_risks"] == ["Supply chain"]
 
-    def test_every_section_gets_its_own_analysis(self, client, mock_filings_deps):
+    def test_every_section_gets_its_own_analysis(self, client, filings_env):
         """Each planned section runs the processor's analysis for its type: a
         section dispatched to another type's prompt would lack its field."""
         data = client.get(
@@ -211,9 +198,9 @@ class TestFilingsEndpointSuccess:
         for key, field in expected_field.items():
             assert field in served[key], key
         assert "beats_misses" in data["eightk"]["analysis"]
-        assert mock_filings_deps["llm"].calls == len(expected_field) + 1
+        assert filings_env.llm.calls == len(expected_field) + 1
 
-    def test_earnings_section_when_present(self, client, mock_filings_deps):
+    def test_earnings_section_when_present(self, client, filings_env):
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -223,7 +210,7 @@ class TestFilingsEndpointSuccess:
         assert "analysis" in eightk
         assert eightk["analysis"]["beats_misses"] == ["Beat"]
 
-    def test_each_analysis_cites_its_filing(self, client, mock_filings_deps):
+    def test_each_analysis_cites_its_filing(self, client, filings_env):
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -238,7 +225,7 @@ class TestFilingsEndpointSuccess:
             assert ref["analyzed_at"]
         assert data["eightk"]["analysis"]["filing_reference"]["accession"] == _MOCK_8K_METADATA["accession"]
 
-    def test_edgar_url_construction(self, client, mock_filings_deps):
+    def test_edgar_url_construction(self, client, filings_env):
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -253,45 +240,32 @@ class TestFilingsEndpointSuccess:
 
 
 class TestFilingsCaching:
-    def test_cache_miss_calls_llm_and_saves(self, client, mock_filings_deps):
+    def test_cache_miss_calls_llm_and_saves(self, client, filings_env):
         """On cache miss, LLM analysis should run and result saved to DB."""
         client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
         )
-        # save_filing_analysis should have been called for each analysis type
-        save_calls = mock_filings_deps["save_cache"].call_args_list
-        analysis_types = [call.args[3] for call in save_calls]
-        assert "risk_10k" in analysis_types
-        assert "mda_10k" in analysis_types
-        assert "balance" in analysis_types
-        assert "earnings" in analysis_types
+        # every analysis type was saved to the cache
+        assert {"risk_10k", "mda_10k", "balance", "earnings"} <= filings_env.cached()
 
-    def test_cache_hit_skips_llm(self, client, mock_filings_deps):
+    def test_cache_hit_skips_llm(self, client, filings_env):
         """On cache hit, should return from DB without calling LLM."""
-        mock_filings_deps["get_cache"].return_value = {
-            "id": "cached-id",
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS),
-            "created_at": "2026-04-01T00:00:00",
-        }
+        filings_env.cache(_EVERYTHING)
         resp = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
         )
         assert resp.status_code == 200
-        assert mock_filings_deps["llm"].calls == 0  # everything is cached
+        assert filings_env.llm.calls == 0  # everything is cached
 
 
 # ── No earnings ────────────────────────────────────────────────────────────
 
 
 class TestFilings8K:
-    def test_no_eightk_when_overview_not_found(self, client, mock_filings_deps):
-        mock_filings_deps["sec"].get_8k_overview.return_value = {
-            "found": False,
-            "text": "No 8-K available",
-            "metadata": {},
-        }
+    def test_no_eightk_when_overview_not_found(self, client, filings_env):
+        del filings_env.edgar.filings["8-K"]
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -299,19 +273,9 @@ class TestFilings8K:
         assert data["eightk"]["kind"] == "none"
         assert "reason" in data["eightk"]
 
-    def test_material_event_when_non_earnings_eightk(self, client, mock_filings_deps):
+    def test_material_event_when_non_earnings_eightk(self, client, filings_env):
         """Non-earnings 8-K (e.g. leadership change) should route to event analyzer."""
-        mock_filings_deps["sec"].get_8k_overview.return_value = {
-            "found": True,
-            "has_earnings": False,
-            "items": ["5.02"],
-            "content_type": "director_change",
-            "is_amendment": False,
-            "has_press_release": False,
-            "date_of_report": "2026-02-15",
-            "context": "Departure of CEO; appointment of interim CEO.",
-            "metadata": _MOCK_8K_METADATA,
-        }
+        filings_env.replace(_event_8k())
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -319,58 +283,36 @@ class TestFilings8K:
         assert data["eightk"]["kind"] == "event"
         assert "impact_assessment" in data["eightk"]["analysis"]
         # The event analysis ran, the earnings analysis did not.
-        analyses = mock_filings_deps["llm"].analyses
+        analyses = filings_env.llm.analyses
         assert analyses.count("impact_assessment") == 1
         assert "beats_misses" not in analyses
 
-    def test_event_not_analyzed_when_item_extraction_fails(self, client, mock_filings_deps):
+    def test_event_not_analyzed_when_item_extraction_fails(self, client, filings_env):
         """Item text failed to extract. edgartools' overview context is always
         metadata (form, filed date, item titles), never event narrative, so it
         is not real input — nothing is analysed or cached."""
-        mock_filings_deps["sec"].get_8k_overview.return_value = {
-            "found": True,
-            "has_earnings": False,
-            "items": ["5.02"],
-            "content_type": "director_change",
-            "context": "8K: Apple Inc. Current Report\n\nFiled: 2026-02-15\nItems: 5.02",
-            "metadata": _MOCK_8K_METADATA,
-        }
-        mock_filings_deps["sec"].get_8k_item.return_value = {
-            "text": "Error extracting 8-K item 5.02: boom", "metadata": {}, "found": False,
-        }
+        filings_env.replace(_event_8k(item_text=""))
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
         ).json()
         assert data["eightk"]["kind"] == "none"
         assert "could not be extracted" in data["eightk"]["reason"]
-        assert "impact_assessment" not in mock_filings_deps["llm"].analyses
-        saved_types = {c.args[3] for c in mock_filings_deps["save_cache"].call_args_list}
-        assert "event" not in saved_types
+        assert "impact_assessment" not in filings_env.llm.analyses
+        assert "event" not in filings_env.cached()
 
-    def test_cached_event_served_when_item_extraction_fails(self, client, mock_filings_deps):
+    def test_cached_event_served_when_item_extraction_fails(self, client, filings_env):
         """A failed re-extraction must not hide an analysis that is already cached."""
-        mock_filings_deps["sec"].get_8k_overview.return_value = {
-            "found": True,
-            "has_earnings": False,
-            "items": ["5.02"],
-            "content_type": "director_change",
-            "context": "8K: Apple Inc. Current Report",
-            "metadata": _MOCK_8K_METADATA,
-        }
-        mock_filings_deps["sec"].get_8k_item.return_value = {
-            "text": "Error extracting 8-K item 5.02: boom", "metadata": {}, "found": False,
-        }
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps({"event_type": "Leadership Change"}),
-        }
+        filings_env.replace(_event_8k(item_text=""))
+        filings_env.cache(_EVERYTHING - {"event"})
+        filings_env.cache({"event"}, {"event_type": "Leadership Change"})
         data = client.get(
             "/api/company/AAPL/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
         ).json()
         assert data["eightk"]["kind"] == "event"
         assert data["eightk"]["analysis"]["event_type"] == "Leadership Change"
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
 
 
 # ── Error cases ────────────────────────────────────────────────────────────
@@ -389,7 +331,7 @@ class TestFilingsAnonAccess:
     """Cached analyses are public for discoverability; generating a fresh
     analysis on cache miss needs a key (BYOK, or operator key signed-in)."""
 
-    def test_anon_with_byok_key_generates(self, client, mock_filings_deps):
+    def test_anon_with_byok_key_generates(self, client, filings_env):
         # No user_id, but a BYOK key → fresh analysis runs on cache miss.
         resp = client.get(
             "/api/company/AAPL/filings",
@@ -398,19 +340,17 @@ class TestFilingsAnonAccess:
         assert resp.status_code == 200
         assert "risk_10k" in resp.json()["tenk"]
 
-    def test_anon_no_key_serves_cache(self, client, mock_filings_deps):
+    def test_anon_no_key_serves_cache(self, client, filings_env):
         # No user_id, no key, everything cached → public read, no LLM call.
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
-        }
+        filings_env.cache(_EVERYTHING)
         with patch.dict("os.environ", {}, clear=True):
             with patch("api.dependencies.os.getenv", return_value=None):
                 resp = client.get("/api/company/AAPL/filings")
         assert resp.status_code == 200
         assert resp.json()["tenk"]["risk_10k"]["summary"] == _MOCK_RISK_ANALYSIS["summary"]
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
 
-    def test_keyless_cache_miss_skips_llm(self, client, mock_filings_deps):
+    def test_keyless_cache_miss_skips_llm(self, client, filings_env):
         # Keyless caller + cache miss → 200, but no analysis generated and no
         # LLM call. Holds whether anonymous or signed-in without a key.
         with patch.dict("os.environ", {}, clear=True):
@@ -421,14 +361,14 @@ class TestFilingsAnonAccess:
                 )
         assert resp.status_code == 200
         assert "risk_10k" not in resp.json().get("tenk", {})
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
 
 
 # ── Rate limiting ─────────────────────────────────────────────────────────
 
 
 class TestFilingsRateLimit:
-    def test_filings_rate_limited_after_10_calls(self, client, mock_filings_deps):
+    def test_filings_rate_limited_after_10_calls(self, client, filings_env):
         """11th request from the same caller within an hour returns 429."""
         headers = {"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"}
         for _ in range(10):
@@ -443,10 +383,9 @@ class TestFilingsRateLimit:
 
 
 class TestFilingsPartialData:
-    def test_no_tenk_returns_without_tenk_section(self, client, mock_filings_deps):
+    def test_no_tenk_returns_without_tenk_section(self, client, filings_env):
         """Companies without a 10-K or 20-F (e.g., new IPOs) should still return."""
-        mock_filings_deps["sec"].get_tenk_filing.side_effect = ValueError("No 10-K")
-        mock_filings_deps["sec"].get_twentyf_filing.side_effect = ValueError("No 20-F")
+        del filings_env.edgar.filings["10-K"]
         data = client.get(
             "/api/company/NEWIPO/filings",
             headers={"X-Google-Api-Key": "test-key", "X-User-Id": "user_testfilings"},
@@ -459,27 +398,11 @@ class TestFilingsPartialData:
 # ── Daily LLM budget (operator-paid only) ─────────────────────────────────
 
 
-@pytest.fixture
-def budget_db(tmp_path, monkeypatch):
-    import api.db as db_module
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "budget.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    # init_db is async, but TestClient drives the FastAPI app which has
-    # init_db in its lifespan. Force the connection open eagerly so
-    # increment_llm_usage finds the table on the very first call.
-    # asyncio.run owns its loop: get_event_loop() here picks up whatever
-    # loop the previous test left behind, which may be closed.
-    import asyncio as _asyncio
-    _asyncio.run(db_module.init_db())
-    yield
-    _asyncio.run(db_module.close_db())
-
-
 class TestFilingsLLMBudget:
     """The daily budget gate fires when the request's provider key comes from
     server env (operator pays). BYOK requests bypass it."""
 
-    def test_byok_bypasses_budget(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_byok_bypasses_budget(self, client, filings_env, temp_db, monkeypatch):
         """Header-supplied key (BYOK) is not charged against the operator's budget."""
         from api import llm_concurrency
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 1)
@@ -491,13 +414,13 @@ class TestFilingsLLMBudget:
             assert resp.status_code == 200
         assert llm_usage("user_byoktest") == 0
 
-    def test_env_key_subject_to_budget(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_env_key_subject_to_budget(self, client, filings_env, temp_db, monkeypatch):
         """When the key resolves from env (no header), the daily budget applies:
         a request generates sections until the budget is spent and lists the
         rest in `budget_exceeded`; the next one has every uncached section
-        refused."""
+        still refused."""
         from api import llm_concurrency
-        _core_only(mock_filings_deps)  # 6 sections: 10-K x3, 10-Q x2, 8-K
+        _core_only(filings_env)  # 6 sections: 10-K x3, 10-Q x2, 8-K
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 2)
         headers = {"X-User-Id": "user_envbudget"}
@@ -509,22 +432,24 @@ class TestFilingsLLMBudget:
         served += ["8-K"] if "analysis" in body["eightk"] else []
         assert len(served) == 2
         assert len(body["budget_exceeded"]) == 4
-        assert mock_filings_deps["llm"].calls == 2
+        assert filings_env.llm.calls == 2
         assert llm_usage("user_envbudget") == 2
 
+        # The two sections generated above are cached now; the other four are
+        # still refused, and nothing more is generated or charged.
         resp = client.get("/api/company/AAPL/filings", headers=headers)
         assert resp.status_code == 200
-        assert len(resp.json()["budget_exceeded"]) == 6
-        assert mock_filings_deps["llm"].calls == 2
+        assert len(resp.json()["budget_exceeded"]) == 4
+        assert filings_env.llm.calls == 2
         assert llm_usage("user_envbudget") == 2
 
     def test_stream_stops_generating_when_budget_runs_out(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
         """Sections past the budget are refused with their own status; the
         ones generated before it ran out still stream, and the stream completes."""
         from api import llm_concurrency
-        _core_only(mock_filings_deps)  # 6 sections
+        _core_only(filings_env)  # 6 sections
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 2)
 
@@ -540,15 +465,13 @@ class TestFilingsLLMBudget:
         assert llm_usage("user_streambudget") == 2
 
     def test_stream_over_budget_refuses_each_uncached_section(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
-        import asyncio as _asyncio
-        import api.db as db_module
         from api import llm_concurrency
-        _core_only(mock_filings_deps)
+        _core_only(filings_env)
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 1)
-        _asyncio.run(db_module.increment_llm_usage("user_streamover"))
+        asyncio.run(db_module.increment_llm_usage("user_streamover"))
 
         events = _stream_events(
             client, "/api/company/AAPL/filings/stream", {"X-User-Id": "user_streamover"}
@@ -557,7 +480,7 @@ class TestFilingsLLMBudget:
         assert len(refused) == 6
         assert {e["message"] for e in refused} == {llm_concurrency.BUDGET_REACHED}
         assert events[-1]["type"] == "complete"
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
         assert llm_usage("user_streamover") == 1
 
 
@@ -566,13 +489,11 @@ class TestFilingsLLMBudget:
 
 def _spent_budget(deps, monkeypatch, user_id):
     """Operator-paid caller whose daily budget is already spent."""
-    import asyncio as _asyncio
-    import api.db as db_module
     from api import llm_concurrency
     _core_only(deps)  # risk/mda/balance 10-K, risk/mda 10-Q, 8-K earnings
     monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
     monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 1)
-    _asyncio.run(db_module.increment_llm_usage(user_id))
+    asyncio.run(db_module.increment_llm_usage(user_id))
 
 
 _UNCACHED_STEPS = {"10-K/balance", "10-Q/risk_10q", "10-Q/mda_10q", "8-K/earnings"}
@@ -580,10 +501,10 @@ _UNCACHED_STEPS = {"10-K/balance", "10-Q/risk_10q", "10-Q/mda_10q", "8-K/earning
 
 class TestSpentBudgetServesCache:
     def test_stream_serves_cached_sections_and_refuses_the_rest(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
-        _spent_budget(mock_filings_deps, monkeypatch, "user_spentstream")
-        _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
+        _spent_budget(filings_env, monkeypatch, "user_spentstream")
+        _cached_only(filings_env, {"risk_10k", "mda_10k"})
 
         events = _stream_events(
             client, "/api/company/AAPL/filings/stream", {"X-User-Id": "user_spentstream"}
@@ -593,14 +514,14 @@ class TestSpentBudgetServesCache:
         assert sections == {"risk_10k", "mda_10k"}
         assert refused == _UNCACHED_STEPS
         assert events[-1]["type"] == "complete"
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
         assert llm_usage("user_spentstream") == 1
 
     def test_json_serves_cached_sections_and_lists_refused_ones(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
-        _spent_budget(mock_filings_deps, monkeypatch, "user_spentjson")
-        _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
+        _spent_budget(filings_env, monkeypatch, "user_spentjson")
+        _cached_only(filings_env, {"risk_10k", "mda_10k"})
 
         resp = client.get("/api/company/AAPL/filings", headers={"X-User-Id": "user_spentjson"})
         assert resp.status_code == 200
@@ -610,9 +531,9 @@ class TestSpentBudgetServesCache:
         assert llm_usage("user_spentjson") == 1
 
     def test_json_refused_eightk_reports_the_budget_not_missing_data(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
-        _spent_budget(mock_filings_deps, monkeypatch, "user_spent8k")
+        _spent_budget(filings_env, monkeypatch, "user_spent8k")
 
         body = client.get(
             "/api/company/AAPL/filings", headers={"X-User-Id": "user_spent8k"}
@@ -624,44 +545,42 @@ class TestSpentBudgetServesCache:
         assert eightk["metadata"]["accession"] == _MOCK_8K_METADATA["accession"]
         assert "analysis" not in eightk
 
-    def test_json_lists_nothing_when_nothing_was_refused(self, client, mock_filings_deps):
-        _core_only(mock_filings_deps)
+    def test_json_lists_nothing_when_nothing_was_refused(self, client, filings_env):
+        _core_only(filings_env)
         body = client.get("/api/company/AAPL/filings", headers=_KEYED).json()
         assert body["budget_exceeded"] == []
 
 
 def _spent_global_budget(deps, monkeypatch):
     """Operator-paid caller under their own budget, with everyone's spent."""
-    import asyncio as _asyncio
-    import api.db as db_module
     from api import llm_concurrency
     _core_only(deps)
     monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
     monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 3)
-    _asyncio.run(db_module.increment_llm_usage(llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY, 3))
+    asyncio.run(db_module.increment_llm_usage(llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY, 3))
 
 
 class TestSpentGlobalBudget:
     def test_json_refuses_uncached_sections_with_the_global_message(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
         from api import llm_concurrency
-        _spent_global_budget(mock_filings_deps, monkeypatch)
-        _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
+        _spent_global_budget(filings_env, monkeypatch)
+        _cached_only(filings_env, {"risk_10k", "mda_10k"})
 
         body = client.get("/api/company/AAPL/filings", headers={"X-User-Id": "user_globaljson"}).json()
         assert set(body["tenk"]) == {"metadata", "risk_10k", "mda_10k"}
         assert set(body["budget_exceeded"]) == _UNCACHED_STEPS
         assert body["eightk"]["reason"] == llm_concurrency.GLOBAL_BUDGET_REACHED
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
         assert llm_usage("user_globaljson") == 0
 
     def test_stream_refuses_uncached_sections_with_the_global_message(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
         from api import llm_concurrency
-        _spent_global_budget(mock_filings_deps, monkeypatch)
-        _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
+        _spent_global_budget(filings_env, monkeypatch)
+        _cached_only(filings_env, {"risk_10k", "mda_10k"})
 
         events = _stream_events(
             client, "/api/company/AAPL/filings/stream", {"X-User-Id": "user_globalstream"}
@@ -671,7 +590,7 @@ class TestSpentGlobalBudget:
         assert {e["message"] for e in refused} == {llm_concurrency.GLOBAL_BUDGET_REACHED}
         assert {e["key"] for e in events if e.get("type") == "section"} == {"risk_10k", "mda_10k"}
         assert events[-1]["type"] == "complete"
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
         assert llm_usage("user_globalstream") == 0
 
 
@@ -679,7 +598,7 @@ class TestSpentGlobalBudget:
 
 
 class TestFilingsConcurrencyCap:
-    async def test_filings_llm_concurrency_capped(self, mock_filings_deps, monkeypatch):
+    async def test_filings_llm_concurrency_capped(self, filings_env, monkeypatch):
         """Concurrent /filings requests must never exceed LLM_DISPATCH_CONCURRENCY
         in-flight LLM dispatches process-wide.
 
@@ -694,7 +613,7 @@ class TestFilingsConcurrencyCap:
 
         monkeypatch.setattr(llm_concurrency, "LLM_DISPATCH_CONCURRENCY", 3)
         llm_concurrency._rebuild_semaphore()
-        llm = mock_filings_deps["llm"]
+        llm = filings_env.llm
         llm.delay = 0.05
 
         headers = {"X-Google-Api-Key": "test-key", "X-User-Id": "user_conccap"}
@@ -704,10 +623,15 @@ class TestFilingsConcurrencyCap:
             # Fire 5 concurrent requests against distinct tickers (each
             # request also dispatches multiple sections internally; with
             # cap=3 the peak must never exceed 3 anywhere).
-            await _asyncio.gather(*[
+            responses = await _asyncio.gather(*[
                 ac.get(f"/api/company/T{i}/filings", headers=headers)
                 for i in range(5)
             ])
+
+        assert [r.status_code for r in responses] == [200] * 5
+        # Close on this loop: the DB work still queued when the requests
+        # returned lands before the loop does.
+        await db_module.close_db()
 
         peak = llm.peak_in_flight
         assert peak <= 3, f"observed peak {peak} > cap 3"
@@ -745,16 +669,11 @@ def _stream_events(client, path, headers=None):
     return events
 
 
-def _core_only(deps):
-    """Restrict the SEC mock to core sections so the stream's conditional
+def _core_only(env):
+    """Restrict the filer to core sections so the stream's conditional
     (Item 1/1C/3/7A) and XBRL sections produce no tasks — keeps the event set
     predictable."""
-    sec = deps["sec"]
-    for m in ("get_business_raw", "get_cybersecurity_raw",
-              "get_legal_proceedings_raw", "get_market_risk_raw"):
-        getattr(sec, m).return_value = {"found": False}
-    sec.get_income_statement.return_value = None
-    sec.get_cashflow_statement.return_value = None
+    env.replace(_tenk_filing())
 
 
 _KEYED = {"X-Google-Api-Key": "test-key", "X-User-Id": "user_streamtest"}
@@ -763,8 +682,8 @@ _KEYED = {"X-Google-Api-Key": "test-key", "X-User-Id": "user_streamtest"}
 class TestFilingsStream:
     """Characterization of GET /{ticker}/filings/stream (previously untested)."""
 
-    def test_stream_generates_and_completes(self, client, mock_filings_deps):
-        _core_only(mock_filings_deps)
+    def test_stream_generates_and_completes(self, client, filings_env):
+        _core_only(filings_env)
         events = _stream_events(client, "/api/company/AAPL/filings/stream", _KEYED)
         types = [e.get("type") for e in events]
         assert "metadata" in types
@@ -777,62 +696,59 @@ class TestFilingsStream:
         risk = next(e for e in events if e.get("type") == "section" and e["key"] == "risk_10k")
         assert risk["data"]["filing_reference"]["accession"] == _MOCK_TENK_METADATA["accession"]
 
-    def test_stream_serves_cached_without_llm(self, client, mock_filings_deps):
-        _core_only(mock_filings_deps)
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
-        }
+    def test_stream_serves_cached_without_llm(self, client, filings_env):
+        _core_only(filings_env)
+        filings_env.cache(_EVERYTHING)
         events = _stream_events(client, "/api/company/AAPL/filings/stream", _KEYED)
         statuses = {e["status"] for e in events if e.get("type") == "progress"}
         assert "cached" in statuses
         assert "done" not in statuses  # nothing generated
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
 
-    def test_stream_keyless_emits_needs_key(self, client, mock_filings_deps):
-        _core_only(mock_filings_deps)
+    def test_stream_keyless_emits_needs_key(self, client, filings_env):
+        _core_only(filings_env)
         with _no_keys():
             events = _stream_events(client, "/api/company/AAPL/filings/stream")
         statuses = {e["status"] for e in events if e.get("type") == "progress"}
         assert "needs_key" in statuses
         assert not any(e.get("type") == "section" for e in events)
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
 
 
 # ── failed extraction must never reach the LLM or the cache ────────────────
 
 
+def _fail_extraction(env, *keys):
+    """Every read of these sections raises, as a transient edgartools error does."""
+    for form in ("10-K", "10-Q"):
+        env.report(form).failures.update({key: 10**6 for key in keys})
+
+
 class TestFailedExtractionNotAnalyzed:
-    def test_stream_skips_section_whose_extraction_failed(self, client, mock_filings_deps):
-        _core_only(mock_filings_deps)
-        mock_filings_deps["sec"].get_risk_factors_raw.side_effect = lambda form: {
-            "text": "Error extracting 1A from 10-K: boom", "metadata": {}, "found": False,
-        }
+    def test_stream_skips_section_whose_extraction_failed(self, client, filings_env):
+        _core_only(filings_env)
+        _fail_extraction(filings_env, "Item 1A")
         events = _stream_events(client, "/api/company/AAPL/filings/stream", _KEYED)
 
         assert events[-1]["type"] == "complete"
         section_keys = {e["key"] for e in events if e.get("type") == "section"}
         assert "risk_10k" not in section_keys and "risk_10q" not in section_keys
         assert "mda_10k" in section_keys
-        assert "key_risks" not in mock_filings_deps["llm"].analyses
-        saved_types = {c.args[3] for c in mock_filings_deps["save_cache"].call_args_list}
-        assert not saved_types & {"risk_10k", "risk_10q"}
+        assert "key_risks" not in filings_env.llm.analyses
+        assert not filings_env.cached() & {"risk_10k", "risk_10q"}
 
 
-    def test_stream_serves_cached_section_whose_extraction_failed(self, client, mock_filings_deps):
+    def test_stream_serves_cached_section_whose_extraction_failed(self, client, filings_env):
         """Keyed caller + transient extraction failure still gets the cached analysis,
         exactly as a keyless caller would."""
-        _core_only(mock_filings_deps)
-        mock_filings_deps["sec"].get_risk_factors_raw.side_effect = lambda form: {
-            "text": "Error extracting 1A from 10-K: boom", "metadata": {}, "found": False,
-        }
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
-        }
+        _core_only(filings_env)
+        _fail_extraction(filings_env, "Item 1A")
+        filings_env.cache(_EVERYTHING)
         events = _stream_events(client, "/api/company/AAPL/filings/stream", _KEYED)
 
         section_keys = {e["key"] for e in events if e.get("type") == "section"}
         assert {"risk_10k", "risk_10q"} <= section_keys
-        assert "key_risks" not in mock_filings_deps["llm"].analyses
+        assert "key_risks" not in filings_env.llm.analyses
 
 
 # ── unusable 8-K: both endpoints must report the same kind ─────────────────
@@ -842,26 +758,12 @@ def _unusable_event_8k(deps):
     """Event 8-K whose item text failed to extract (kept as kind 'event', empty
     raw text, so _plan_sections marks it cache_only)."""
     _core_only(deps)
-    deps["sec"].get_8k_overview.return_value = {
-        "found": True,
-        "has_earnings": False,
-        "items": ["5.02"],
-        "content_type": "director_change",
-        "context": "8K: Apple Inc. Current Report",
-        "metadata": _MOCK_8K_METADATA,
-    }
-    deps["sec"].get_8k_item.return_value = {
-        "text": "Error extracting 8-K item 5.02: boom", "metadata": {}, "found": False,
-    }
+    deps.replace(_event_8k(item_text=""))
 
 
 def _cached_event_only(deps):
     """Cache holds an analysis for the 8-K event only; all other sections miss."""
-    async def lookup(ticker, form_type, accession, analysis_type):
-        if form_type == "8-K" and analysis_type == "event":
-            return {"analysis_json": json.dumps({"event_type": "Leadership Change"})}
-        return None
-    deps["get_cache"].side_effect = lookup
+    deps.cache({"event"}, {"event_type": "Leadership Change"})
 
 
 class TestUnusableEightKKindParity:
@@ -871,17 +773,17 @@ class TestUnusableEightKKindParity:
         metadata = next(e for e in events if e.get("type") == "metadata")
         return json_kind, metadata, events
 
-    def test_stream_reports_none_when_unusable_and_uncached(self, client, mock_filings_deps):
-        _unusable_event_8k(mock_filings_deps)
+    def test_stream_reports_none_when_unusable_and_uncached(self, client, filings_env):
+        _unusable_event_8k(filings_env)
         json_kind, metadata, events = self._both(client)
         assert metadata["eightk_kind"] == "none"
         assert metadata["eightk_metadata"] is None
         assert not any(e.get("type") == "section" and e["form"] == "8-K" for e in events)
         assert json_kind == metadata["eightk_kind"]
 
-    def test_stream_reports_event_and_emits_cached_section(self, client, mock_filings_deps):
-        _unusable_event_8k(mock_filings_deps)
-        _cached_event_only(mock_filings_deps)
+    def test_stream_reports_event_and_emits_cached_section(self, client, filings_env):
+        _unusable_event_8k(filings_env)
+        _cached_event_only(filings_env)
         json_kind, metadata, events = self._both(client)
         assert metadata["eightk_kind"] == "event"
         assert metadata["eightk_metadata"] is not None
@@ -889,30 +791,29 @@ class TestUnusableEightKKindParity:
         assert len(sections) == 1
         assert sections[0]["data"]["event_type"] == "Leadership Change"
         assert json_kind == metadata["eightk_kind"]
-        assert "impact_assessment" not in mock_filings_deps["llm"].analyses
+        assert "impact_assessment" not in filings_env.llm.analyses
 
 
 # ── #5: keyless callers must not pay for raw section extraction ────────────
 
 
+def _assert_no_raw_reads(env, *forms):
+    """No section of the latest filing of these forms was read."""
+    for form in forms:
+        assert not env.report(form).reads, form
+
+
 class TestKeylessSkipsRawExtraction:
-    def test_stream_keyless_skips_raw_extraction(self, client, mock_filings_deps):
-        _core_only(mock_filings_deps)
+    def test_stream_keyless_skips_raw_extraction(self, client, filings_env):
+        _core_only(filings_env)
         with _no_keys():
             _stream_events(client, "/api/company/AAPL/filings/stream")
-        sec = mock_filings_deps["sec"]
-        sec.get_risk_factors_raw.assert_not_called()
-        sec.get_mda_raw.assert_not_called()
-        sec.balance_sheet_text.assert_not_called()
-        sec.get_earnings_data.assert_not_called()
+        _assert_no_raw_reads(filings_env, "10-K", "10-Q", "8-K")
 
-    def test_get_keyless_skips_raw_extraction(self, client, mock_filings_deps):
+    def test_get_keyless_skips_raw_extraction(self, client, filings_env):
         with _no_keys():
             client.get("/api/company/AAPL/filings")
-        sec = mock_filings_deps["sec"]
-        sec.get_risk_factors_raw.assert_not_called()
-        sec.get_mda_raw.assert_not_called()
-        sec.balance_sheet_text.assert_not_called()
+        _assert_no_raw_reads(filings_env, "10-K", "10-Q")
 
 
 # ── #6: budget charged per LLM analysis actually run ───────────────────────
@@ -922,11 +823,7 @@ _ENV_USER = "user_perSection"
 
 def _cached_only(deps, cached_types):
     """Cache holds analyses for `cached_types` only; every other section misses."""
-    async def lookup(ticker, form_type, accession, analysis_type):
-        if analysis_type in cached_types:
-            return {"analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)}
-        return None
-    deps["get_cache"].side_effect = lookup
+    deps.cache(cached_types)
 
 
 def _generated(events):
@@ -934,18 +831,18 @@ def _generated(events):
 
 
 class TestBudgetChargedPerSection:
-    def test_n_uncached_sections_charge_n(self, client, mock_filings_deps, budget_db, monkeypatch):
-        _core_only(mock_filings_deps)  # risk/mda/balance 10-K, risk/mda 10-Q, 8-K earnings
-        _cached_only(mock_filings_deps, {"risk_10k", "mda_10k"})
+    def test_n_uncached_sections_charge_n(self, client, filings_env, temp_db, monkeypatch):
+        _core_only(filings_env)  # risk/mda/balance 10-K, risk/mda 10-Q, 8-K earnings
+        _cached_only(filings_env, {"risk_10k", "mda_10k"})
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
 
         resp = client.get("/api/company/AAPL/filings", headers={"X-User-Id": _ENV_USER})
         assert resp.status_code == 200
         assert llm_usage(_ENV_USER) == 4
 
-    def test_stream_n_uncached_sections_charge_n(self, client, mock_filings_deps, budget_db, monkeypatch):
-        _core_only(mock_filings_deps)
-        _cached_only(mock_filings_deps, {"balance"})
+    def test_stream_n_uncached_sections_charge_n(self, client, filings_env, temp_db, monkeypatch):
+        _core_only(filings_env)
+        _cached_only(filings_env, {"balance"})
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
 
         events = _stream_events(client, "/api/company/AAPL/filings/stream", {"X-User-Id": _ENV_USER})
@@ -954,10 +851,10 @@ class TestBudgetChargedPerSection:
         assert llm_usage(_ENV_USER) == 5
 
     def test_section_refused_a_dispatch_slot_charges_nothing(
-        self, client, mock_filings_deps, budget_db, monkeypatch
+        self, client, filings_env, temp_db, monkeypatch
     ):
         from api import llm_concurrency
-        _core_only(mock_filings_deps)
+        _core_only(filings_env)
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         monkeypatch.setattr(llm_concurrency, "LLM_DISPATCH_CONCURRENCY", 0)
         monkeypatch.setattr(llm_concurrency, "LLM_DISPATCH_WAIT_SECONDS", 0.01)
@@ -965,52 +862,44 @@ class TestBudgetChargedPerSection:
 
         resp = client.get("/api/company/AAPL/filings", headers={"X-User-Id": _ENV_USER})
         assert resp.status_code == 200
-        assert mock_filings_deps["llm"].calls == 0
+        assert filings_env.llm.calls == 0
         assert llm_usage(_ENV_USER) == 0
 
-    def test_fully_cached_charges_nothing(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_fully_cached_charges_nothing(self, client, filings_env, temp_db, monkeypatch):
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
-        }
+        filings_env.cache(_EVERYTHING)
         resp = client.get("/api/company/AAPL/filings", headers={"X-User-Id": _ENV_USER})
         assert resp.status_code == 200
         assert llm_usage(_ENV_USER) == 0
 
-    def test_fully_cached_served_even_when_over_budget(self, client, mock_filings_deps, budget_db, monkeypatch):
-        import asyncio as _asyncio
-        import api.db as db_module
+    def test_fully_cached_served_even_when_over_budget(self, client, filings_env, temp_db, monkeypatch):
         from api import llm_concurrency
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 1)
-        _asyncio.run(db_module.increment_llm_usage(_ENV_USER))
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
-        }
+        asyncio.run(db_module.increment_llm_usage(_ENV_USER))
+        filings_env.cache(_EVERYTHING)
         resp = client.get("/api/company/AAPL/filings", headers={"X-User-Id": _ENV_USER})
         assert resp.status_code == 200
         assert llm_usage(_ENV_USER) == 1
 
-    def test_stream_fully_cached_charges_nothing(self, client, mock_filings_deps, budget_db, monkeypatch):
-        _core_only(mock_filings_deps)
+    def test_stream_fully_cached_charges_nothing(self, client, filings_env, temp_db, monkeypatch):
+        _core_only(filings_env)
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
-        mock_filings_deps["get_cache"].return_value = {
-            "analysis_json": json.dumps(_MOCK_RISK_ANALYSIS)
-        }
+        filings_env.cache(_EVERYTHING)
         events = _stream_events(client, "/api/company/AAPL/filings/stream", {"X-User-Id": _ENV_USER})
         assert events[-1]["type"] == "complete"
         assert llm_usage(_ENV_USER) == 0
 
-    def test_stream_cache_only_miss_charges_nothing(self, client, mock_filings_deps, budget_db, monkeypatch):
+    def test_stream_cache_only_miss_charges_nothing(self, client, filings_env, temp_db, monkeypatch):
         """Failed-extraction sections never generate, so their cache misses cost nothing."""
-        _core_only(mock_filings_deps)
+        _core_only(filings_env)
         monkeypatch.setenv("GOOGLE_API_KEY", "env-key")
-        failed = {"text": "Error extracting: boom", "metadata": {}, "found": False}
-        sec = mock_filings_deps["sec"]
-        sec.get_risk_factors_raw.side_effect = lambda form: failed
-        sec.get_mda_raw.side_effect = lambda form: failed
-        sec.balance_sheet_text.side_effect = ValueError("no XBRL balance sheet")
-        sec.get_8k_overview.return_value = {"found": False, "text": "No 8-K", "metadata": {}}
+        filings_env.replace(_tenk_filing(balance_sheet=False))  # no XBRL balance sheet
+        filings_env.replace(tenq(
+            _ACCESSION["10-Q"], _MOCK_TENQ_METADATA["filing_date"], "10-Q risk", balance_sheet=False,
+        ))
+        _fail_extraction(filings_env, "Item 1A", "Item 7", "Item 2")
+        del filings_env.edgar.filings["8-K"]
 
         events = _stream_events(client, "/api/company/AAPL/filings/stream", {"X-User-Id": _ENV_USER})
         assert events[-1]["type"] == "complete"
@@ -1047,8 +936,8 @@ class TestFilingsOperatorKeyAllowlist:
         priv, _ = rsa_keypair
         return {"X-Clerk-Session-Token": _make_token(priv)}
 
-    def test_non_lendable_model_needs_own_key(self, client, mock_filings_deps, budget_db, signed_in):
-        _core_only(mock_filings_deps)
+    def test_non_lendable_model_needs_own_key(self, client, filings_env, temp_db, signed_in):
+        _core_only(filings_env)
         headers = {**signed_in, "X-Model-Id": _google_model(lendable=False).id}
 
         resp = client.get("/api/company/AAPL/filings", headers=headers)
@@ -1058,24 +947,23 @@ class TestFilingsOperatorKeyAllowlist:
         statuses = {e["status"] for e in events if e.get("type") == "progress" and e["step"] != "edgar_fetch"}
         assert statuses == {"needs_key"}
 
-        sec = mock_filings_deps["sec"]
-        sec.get_risk_factors_raw.assert_not_called()  # treated as keyless
-        assert mock_filings_deps["llm"].calls == 0
+        _assert_no_raw_reads(filings_env, "10-K", "10-Q")  # treated as keyless
+        assert filings_env.llm.calls == 0
         assert llm_usage(TEST_SUB) == 0
 
-    def test_lendable_model_runs_on_operator_key(self, client, mock_filings_deps, budget_db, signed_in):
-        _core_only(mock_filings_deps)
+    def test_lendable_model_runs_on_operator_key(self, client, filings_env, temp_db, signed_in):
+        _core_only(filings_env)
         headers = {**signed_in, "X-Model-Id": _google_model(lendable=True).id}
 
         events = _stream_events(client, "/api/company/AAPL/filings/stream", headers)
         assert len(_generated(events)) == 6
         assert llm_usage(TEST_SUB) == 6
 
-    def test_sections_are_charged_by_the_models_price(self, client, mock_filings_deps, budget_db, signed_in):
+    def test_sections_are_charged_by_the_models_price(self, client, filings_env, temp_db, signed_in):
         """One budget unit is one default-model call: a pricier lendable
         model's section costs its price ratio in units."""
         from tests.test_llm_budget import budget_units
-        _core_only(mock_filings_deps)
+        _core_only(filings_env)
         pricier = [m for m in models_where(provider="google_genai", operator_lendable=True) if budget_units(m) > 1]
         if not pricier:
             pytest.skip("no lendable Google model priced above the default model")
@@ -1089,8 +977,8 @@ class TestFilingsOperatorKeyAllowlist:
         assert len(_generated(events)) == 6
         assert llm_usage(TEST_SUB) == 6 * budget_units(model)
 
-    def test_own_key_runs_non_lendable_model(self, client, mock_filings_deps, budget_db, signed_in):
-        _core_only(mock_filings_deps)
+    def test_own_key_runs_non_lendable_model(self, client, filings_env, temp_db, signed_in):
+        _core_only(filings_env)
 
         events = _stream_events(
             client, "/api/company/AAPL/filings/stream",

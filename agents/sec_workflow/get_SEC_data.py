@@ -5,7 +5,6 @@ import logging
 import threading
 from collections.abc import Callable
 from typing import Literal, Optional, Dict, Any
-from datetime import datetime
 
 from cachetools import LRUCache
 
@@ -50,7 +49,7 @@ _EXTRACTION_MEMO_SIZE = 64
 # object and re-ran section detection. This state makes each step run once:
 #
 # - ``form_locks[slot]`` (RLock): loading a form's filing + report object, and
-#   ``refresh_latest_filing`` swapping them. Report object and metadata are
+#   ``refresh_latest_filings`` swapping them. Report object and metadata are
 #   read together under it so a memo key never pairs a new accession with
 #   the old filing's text.
 # - ``parse_locks[slot]``: first access of ``report.sections`` (the document
@@ -277,47 +276,6 @@ class SECDataRetrieval:
         # Forms a full-history lookup found no filing of (see refresh).
         self._absent_forms: set[str] = set()
 
-    def check_filing_availability(self) -> Dict[str, Any]:
-        """Check what filings are available for this company.
-
-        Returns:
-            Dict with ticker, company_name, has_10k, and has_10q fields.
-        """
-        result = {
-            "ticker": self.ticker,
-            "company_name": self.company.name,
-            "is_foreign": False,
-            "has_10k": False,
-            "has_10q": False,
-            "has_8k": False,
-            "has_20f": False,
-        }
-        try:
-            result["is_foreign"] = self.company.is_foreign
-        except Exception:
-            pass
-        try:
-            filing_10k = self.company.latest(form="10-K")
-            result["has_10k"] = filing_10k is not None
-        except Exception:
-            pass
-        try:
-            filing_10q = self.company.latest(form="10-Q")
-            result["has_10q"] = filing_10q is not None
-        except Exception:
-            pass
-        try:
-            filing_8k = self.company.get_filings(form="8-K").latest(1)
-            result["has_8k"] = filing_8k is not None
-        except Exception:
-            pass
-        try:
-            filing_20f = self.company.latest(form="20-F")
-            result["has_20f"] = filing_20f is not None
-        except Exception:
-            pass
-        return result
-
     # Lazy getters for filings (EntityFiling objects). Each form's load runs
     # under its form lock so concurrent first calls fetch and build once.
     def get_tenk_filing(self):
@@ -408,10 +366,6 @@ class SECDataRetrieval:
 
     def _fetch_latest_eightk_filing(self):
         return self._fetch_latest("8-K")
-
-    def refresh_latest_filing(self, form: Literal["10-K", "10-Q", "8-K", "20-F"]) -> Optional[FilingMetadata]:
-        """``refresh_latest_filings`` for one form."""
-        return self.refresh_latest_filings((form,))[form]
 
     def refresh_latest_filings(
         self, forms, reuse_company: bool = False,
@@ -746,6 +700,23 @@ class SECDataRetrieval:
             return json.loads(stmt.to_dataframe().to_json(orient="split"))
         except Exception:
             return None
+
+    def xbrl_extract(
+        self,
+        form: Literal["10-K", "10-Q"],
+        name: str,
+        extract: Callable[[Any, FilingMetadata], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """``extract(financials, metadata)`` over the latest ``form``'s XBRL
+        financials, memoized per accession under ``name`` like the section
+        extracts (kept only when ``found``; a refresh to a newer filing drops
+        it). Raises if the filing is unavailable."""
+        report, metadata = _load_report(self, form)
+        # No report object: XBRL needs no document parse (see _memoized_extract).
+        return _memoized_extract(
+            self, form, None, metadata, ("xbrl", name),
+            lambda: extract(report.financials, metadata),
+        )
 
     # Legacy methods for backward compatibility (updated to be form-aware)
     def extract_risk_factors(self, form: Literal["10-K", "10-Q"] = "10-K") -> str:

@@ -4,7 +4,7 @@ Bug: a stronger model called ``get_company_news`` with structured arguments
 (``{"ticker": "NVDA", "days": 7}``) and LangChain raised
 ``ToolException: Too many arguments to single-input tool``. Every tool was a
 single-input ``Tool`` taking one string. Tools are now ``StructuredTool``s with
-explicit args schemas that ignore unknown arguments, while the graph's
+explicit args schemas that ignore unknown arguments, while the
 ``tool.ainvoke("")`` / single-string call shape keeps working.
 """
 
@@ -56,6 +56,19 @@ _EXPECTED_DESCRIPTIONS = {
     ),
     'get_balance_sheet_summary': (
         'Get balance sheet summary with key metrics and red flags.'
+    ),
+    'get_income_statement': (
+        'Get the income statement (revenue, gross profit, operating income, net '
+        'income, EPS) from the latest 10-K and 10-Q, with each line labelled by '
+        'fiscal period. These are the exact XBRL figures: quote them when '
+        'stating revenue, margins, net income, EPS and similar numbers.'
+    ),
+    'get_cash_flow_statement': (
+        'Get the cash flow statement (operating cash flow, capex, investing and '
+        'financing flows) from the latest 10-K and 10-Q, with each line '
+        'labelled by fiscal period. These are the exact XBRL figures: quote '
+        'them when stating operating cash flow, capex, free cash flow inputs '
+        'and similar numbers.'
     ),
     'get_complete_10k_text': (
         'Get list of available 10-K sections retrieved as raw text.'
@@ -263,17 +276,13 @@ class _FakeTavilyClient:
 
 
 @pytest.fixture
-async def boundaries(tmp_path, monkeypatch):
+def boundaries(temp_db, monkeypatch):
     """Fakes at every external boundary the tool bodies reach, so the real
     implementations run behind the argument layer under test: an in-memory
     EDGAR plus a fake chat model (tests/sec_fakes.py; `_build("sec")`),
     yfinance's ``Ticker``, Tavily's search and research clients, and a temp
     SQLite DB (analysis cache, briefings)."""
     from agents.technical_workflow import indicator_window
-
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
 
     edgar = FakeEdgar()
     edgar.publish(tenk("0000320193-25-000101", "2025-11-01", "10-K risk: supply chain."))
@@ -287,7 +296,6 @@ async def boundaries(tmp_path, monkeypatch):
     monkeypatch.setattr(research_tools, "TavilyClient", _FakeTavilyClient)
     yield
     indicator_window._retriever_cache.clear()
-    await db_module.close_db()
 
 
 def _assert_ran(name: str, out: str) -> None:
@@ -327,7 +335,7 @@ async def test_tools_are_not_single_input(family, name):
     assert isinstance(tool, StructuredTool)
 
 
-async def test_graph_worker_runs_every_tool_with_its_empty_string_call(boundaries):
+async def test_graph_worker_runs_every_tool_with_no_planned_arguments(boundaries):
     tools = {t.name: t for family in FAMILIES for t in _build(family)}
     worker = create_worker_node(tools)
     for step_id, name in enumerate(tools, start=1):
@@ -456,19 +464,10 @@ async def test_trial_metering_still_applies_to_structured_news_calls(tavily):
     assert first == _EXPECTED_NEWS
     assert again == _EXPECTED_NEWS  # rewording is a cache hit, not a second charge
     assert budget.calls == 2  # news (1) + web_search refused (2)
-    assert web == research_tools.TRIAL_SEARCH_EXHAUSTED
+    assert web == research_tools.SEARCH_LIMIT_REACHED
 
 
 # ── Briefing: days arrives as int, numeric string, junk, or not at all ───────
-
-
-@pytest.fixture
-async def fresh_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    await db_module.init_db()
-    yield
-    await db_module.close_db()
 
 
 @pytest.mark.parametrize(
@@ -483,7 +482,7 @@ async def fresh_db(tmp_path, monkeypatch):
         ("30", 30),
     ],
 )
-async def test_briefing_history_days_argument(fresh_db, args, window):
+async def test_briefing_history_days_argument(temp_db, args, window):
     await db_module.save_briefing(
         raw_json="{}",
         market_regime="Bull",
@@ -502,7 +501,7 @@ async def test_briefing_history_days_argument(fresh_db, args, window):
     assert "BULLISH" in out
 
 
-async def test_latest_briefing_accepts_named_arguments(fresh_db):
+async def test_latest_briefing_accepts_named_arguments(temp_db):
     tools = {t.name: t for t in briefing_tools.create_briefing_tools("AAPL", user_id=USER_ID)}
     out = await tools["get_latest_briefing"].ainvoke({"ticker": "AAPL", "limit": 3})
     assert out == "No briefings have been generated yet."
@@ -530,8 +529,8 @@ def edgar(monkeypatch):
         ({}, "2.02"),
         ("1.01", "1.01"),
         ({"query": "5.02"}, "5.02"),
-        # The plan worker's `ainvoke("")`, and blank items a model may send,
-        # mean "no item chosen": the default, not a lookup of item ''.
+        # A bare `ainvoke("")`, and blank items a model may send, mean
+        # "no item chosen": the default, not a lookup of item ''.
         ("", "2.02"),
         ("   ", "2.02"),
         ({"item": ""}, "2.02"),

@@ -17,14 +17,8 @@ from tests.conftest import CLERK_USER, byok_header, llm_usage, set_operator_key
 client = TestClient(app)
 
 
-@pytest.fixture(autouse=True)
-def _temp_db(tmp_path, monkeypatch):
-    """Routes that reach the DB (e.g. ticker enrichment) must not open data/chats.db."""
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "default.db")
-    monkeypatch.setattr(db_module, "_db", None)
-    asyncio.run(db_module.init_db())
-    yield
-    asyncio.run(db_module.close_db())
+# Routes that reach the DB (e.g. ticker enrichment) must not open data/chats.db.
+pytestmark = pytest.mark.usefixtures("temp_db")
 
 
 USER_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -312,7 +306,7 @@ class _CountingFakeLLM:
 
 @pytest.fixture
 def budget_env(monkeypatch):
-    """Temp DB (the autouse `_temp_db`), a one-ticker watchlist, and a fake LLM at the provider boundary.
+    """Temp DB (the module-wide `temp_db`), a one-ticker watchlist, and a fake LLM at the provider boundary.
 
     The real BriefingService and route run; only the LLM (FakeListChatModel)
     and the yfinance/Tavily/regime fetches are faked.

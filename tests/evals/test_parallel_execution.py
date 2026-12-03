@@ -37,12 +37,12 @@ from agents.planner import QueryPlan, AnalysisStep
 def _as_tool(name: str, func) -> Tool:
     """Wrap a callable as a langchain tool object.
 
-    The worker awaits ``tools_dict[name].ainvoke("")`` (rather than calling the
-    func directly) so the run's callbacks and tracing reach any LLM calls
+    The worker awaits ``tools_dict[name].ainvoke(...)`` (rather than calling
+    the func directly) so the run's callbacks and tracing reach any LLM calls
     inside, so tests must expose tool objects, not raw lambdas. A single-input
-    ``Tool`` is enough for the worker's empty-string call; production tools are
-    ``StructuredTool``s, whose argument handling tests/test_tool_arg_schemas.py
-    covers.
+    ``Tool`` has no args schema, so the worker calls it with the empty string;
+    production tools are ``StructuredTool``s, whose planned arguments
+    tests/test_planner_tool_args.py and tests/test_tool_arg_schemas.py cover.
     """
     return Tool.from_function(name=name, description=name, func=func)
 
@@ -339,23 +339,18 @@ class TestExtractFilingRef:
 
 
 @pytest.fixture
-async def sec_env(tmp_path, monkeypatch):
+def sec_env(temp_db, monkeypatch):
     """Temp DB (the analysis cache's store) + an in-memory EDGAR; yields a fake
     chat model at the LLM boundary that records its calls."""
-    import api.db as db_module
     from tests.sec_fakes import CountingChatModel, FakeEdgar, eightk, tenk, tenq
 
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(db_module, "_db", None)
     monkeypatch.delenv("FILING_FRESHNESS_TTL_SECONDS", raising=False)
-    await db_module.init_db()
     edgar = FakeEdgar()
     edgar.publish(tenk("0000320193-25-000101", "2025-11-01", "10-K risk: supply chain."))
     edgar.publish(tenq("0000320193-26-000111", "2026-02-01", "10-Q risk: new tariffs."))
     edgar.publish(eightk("0000320193-26-000121", "2026-01-30"))
     edgar.install(monkeypatch)
-    yield CountingChatModel()
-    await db_module.close_db()
+    return CountingChatModel()
 
 
 async def _all_summaries(llm) -> str:

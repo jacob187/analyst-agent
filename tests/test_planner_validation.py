@@ -34,10 +34,11 @@ class TestQueryPlanStepsCap:
         plan = QueryPlan(query_type="complex", requires_planning=True, steps=steps)
         assert len(plan.steps) == MAX_PLAN_STEPS
 
-    def test_rejects_plan_above_max_steps(self):
+    def test_trims_plan_above_max_steps(self):
+        # Trimmed rather than rejected: a rejected plan failed the whole query.
         steps = [_step(i) for i in range(1, MAX_PLAN_STEPS + 2)]
-        with pytest.raises(ValidationError):
-            QueryPlan(query_type="complex", requires_planning=True, steps=steps)
+        plan = QueryPlan(query_type="complex", requires_planning=True, steps=steps)
+        assert [s.id for s in plan.steps] == list(range(1, MAX_PLAN_STEPS + 1))
 
     def test_accepts_typical_5_step_plan(self):
         steps = [_step(i) for i in range(1, 6)]

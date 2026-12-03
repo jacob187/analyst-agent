@@ -38,7 +38,7 @@ from api.tracing import capture_spans, get_tracer, setup_tracing, shutdown_traci
 from langgraph.prebuilt import create_react_agent
 
 # Fixtures/helpers shared with the chat WS tests (temp SQLite DB, frame draining).
-from tests.test_chat_ws import _drain_until, client, temp_db  # noqa: F401
+from tests.test_chat_ws import _drain_until, client  # noqa: F401
 
 KIND = SpanAttributes.OPENINFERENCE_SPAN_KIND
 LLM_KIND = OpenInferenceSpanKindValues.LLM.value

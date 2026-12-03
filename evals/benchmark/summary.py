@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import Any
 
 from evals.benchmark.common import utc_now
+from evals.benchmark.known_answers import figures_tally
 from evals.benchmark.pricing import cost_text, estimate_cost, usage_text
 from evals.benchmark.runs import LoadedRun
 from evals.benchmark.schemas import Judgement, Pricing, QuestionResult
@@ -184,6 +185,8 @@ def build_summary(runs: list[LoadedRun], judgement: Judgement | None = None) -> 
             "failed_ids": sorted(r.id for r in results if r.status == "failed"),
             "error_ids": sorted(r.id for r in results if r.errors),
             **_aggregate(results, meta.pricing),
+            # Known-answer figures scored by the figure checker; None = no question asked for any.
+            "figures_correct": figures_tally(results),
         }
         by_cat: dict[str, list[QuestionResult]] = defaultdict(list)
         for r in results:
@@ -263,6 +266,9 @@ def summary_text(summary: dict[str, Any]) -> str:
         )
     if summary["deltas"] is not None:
         lines.append(delta_text(summary["deltas"]))
+    for run in summary["runs"]:
+        if run["figures_correct"] is not None:
+            lines.append(f"{run['label']}: figures_correct {run['figures_correct']['text']}")
     for run in summary["runs"]:
         lines.append(
             f"{run['label']}: failed {', '.join(run['failed_ids']) or 'none'}; "

@@ -1,20 +1,34 @@
 """Model registry endpoint — serves available LLM models to the frontend."""
 
+import logging
 import os
+import sqlite3
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from agents.model_registry import get_all_models
+from api import dependencies, llm_concurrency
+from api.db import get_llm_usage
 from api.dependencies import (
     ANON_FREE_QUERIES,
     ApiKeys,
+    free_trial_ip_key,
+    free_trial_key,
     free_trial_model_id,
     free_trial_open,
     get_api_keys,
     operator_may_lend,
 )
+from api.rate_limit import client_ip
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["models"])
+
+# Budget units one chat question costs, for `approx_questions_remaining`: a
+# question averaged ~3.5 default-model calls in the benchmark (router + answer
+# + history summary; more with tools or planning), rounded up.
+UNITS_PER_QUESTION = 4
 
 
 @router.get("/models")
@@ -67,3 +81,54 @@ async def env_keys(keys: ApiKeys = Depends(get_api_keys)):
         "free_trial_model_id": free_trial_model_id() if trial_open else None,
         "free_trial_queries": ANON_FREE_QUERIES,
     }
+
+
+@router.get("/usage")
+async def usage(request: Request, keys: ApiKeys = Depends(get_api_keys)):
+    """Today's operator-paid allowance left for this caller (UTC day).
+
+    Signed in (a verified Clerk user, or the self-host operator id): budget
+    units from `user_llm_usage`, the limit `user_daily_budget()`, and
+    `global_exhausted` once every signed-in user's pool is spent.
+    `approx_questions_remaining` is `units_remaining // UNITS_PER_QUESTION`.
+
+    Anonymous: this IP's free-trial queries left, and `global_exhausted` once
+    the trial's global daily cap is spent. Trial fields are null when no
+    trial is offered (no free-tier model or no operator key for it).
+
+    Unknown or unreadable counts are null, never a 500: the UI hides them.
+    """
+    body = {
+        "signed_in": keys.user_id is not None,
+        "units_used": None,
+        "units_limit": None,
+        "units_remaining": None,
+        "global_exhausted": False,
+        "approx_questions_remaining": None,
+        "trial_queries_remaining": None,
+        "trial_queries_limit": None,
+    }
+    try:
+        if keys.user_id is not None:
+            used = await llm_concurrency.read_budget_usage(keys.user_id)
+            limit = llm_concurrency.user_daily_budget()
+            remaining = max(0, limit - used.user)
+            body.update(
+                units_used=used.user,
+                units_limit=limit,
+                units_remaining=remaining,
+                global_exhausted=used.overall >= llm_concurrency.LLM_GLOBAL_DAILY_BUDGET,
+                approx_questions_remaining=remaining // UNITS_PER_QUESTION,
+            )
+        elif free_trial_model_id() and free_trial_key():
+            ip_used = await get_llm_usage(free_trial_ip_key(client_ip(request)))
+            trial_used = await get_llm_usage(dependencies.FREE_TRIAL_GLOBAL_USAGE_KEY)
+            limit = dependencies.ANON_FREE_QUERIES
+            body.update(
+                global_exhausted=trial_used >= dependencies.ANON_FREE_DAILY_CAP,
+                trial_queries_remaining=max(0, limit - ip_used),
+                trial_queries_limit=limit,
+            )
+    except (sqlite3.Error, OSError):
+        logger.exception("Could not read today's usage for /usage")
+    return body

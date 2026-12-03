@@ -225,7 +225,7 @@ async def _tool_company_news(
     Args:
         ticker: Company ticker symbol
         tavily_api_key: Tavily API key
-        allow_retry: Free-trial meter, called before the week-range fallback
+        allow_retry: Search meter, called before the week-range fallback
             since that's a second billed search. False skips the fallback.
     """
     try:
@@ -239,7 +239,7 @@ async def _tool_company_news(
         result: dict | str | None = None
         for time_range in ("day", "week"):
             if time_range == "week" and allow_retry and not await allow_retry():
-                return TRIAL_SEARCH_EXHAUSTED
+                return SEARCH_LIMIT_REACHED
             search = TavilySearch(
                 tavily_api_key=tavily_api_key,
                 max_results=7,
@@ -405,8 +405,8 @@ async def _tool_industry_trends(ticker: str, tavily_api_key: str, search_depth: 
         return f"Failed to analyze industry trends: {e}"
 
 
-TRIAL_SEARCH_EXHAUSTED = (
-    "Web research is unavailable: the free trial's daily search limit is reached. "
+SEARCH_LIMIT_REACHED = (
+    "Web research is unavailable: today's web search limit is reached. "
     "Answer from SEC filings and market data instead."
 )
 
@@ -424,11 +424,11 @@ async def _metered_search(
     if cache_key in _research_cache:
         return _research_cache[cache_key]
     if not await search_budget():
-        return TRIAL_SEARCH_EXHAUSTED
+        return SEARCH_LIMIT_REACHED
 
     result = await func(query, search_budget)
     # Error strings aren't cached — that would pin a transient failure for the TTL.
-    if not result.startswith(("Failed", "News retrieval timed out", TRIAL_SEARCH_EXHAUSTED)):
+    if not result.startswith(("Failed", "News retrieval timed out", SEARCH_LIMIT_REACHED)):
         _research_cache[cache_key] = result
     return result
 
@@ -447,7 +447,8 @@ def create_research_tools(
     Args:
         ticker: Company ticker symbol
         tavily_api_key: Tavily API key
-        search_budget: Free-trial mode. Awaited before each uncached search;
+        search_budget: Metered mode, for searches on the operator's key (the
+            anonymous free trial, or a signed-in user). Awaited before each uncached search;
             False means today's allowance is spent. Every search drops to
             "basic" depth (1 credit instead of 2), and deep_research — 4-250
             credits per call — is served by a basic web search under the same

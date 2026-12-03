@@ -22,7 +22,7 @@ interface CompanyDashboardProps {
 }
 
 export function CompanyDashboard({ ticker, initialSessionId }: CompanyDashboardProps) {
-  const { keys, loaded: keysLoaded, hasRequiredKeys, ownKeyModel } = useApiKeys();
+  const { keys, loaded: keysLoaded, hasRequiredKeys, ownKeyModel, usingOwnKey } = useApiKeys();
 
   // Profile — fetched client-side so it doesn't block the initial page render
   const [profile, setProfile] = useState<CompanyProfileResponse | null>(null);
@@ -320,7 +320,12 @@ export function CompanyDashboard({ ticker, initialSessionId }: CompanyDashboardP
                   </a>
                 </div>
               ) : (
-                <ChatWindow ticker={ticker} keys={keys} initialSessionId={sessionId} />
+                <ChatWindow
+                  ticker={ticker}
+                  keys={keys}
+                  initialSessionId={sessionId}
+                  usingOwnKey={usingOwnKey}
+                />
               )}
             </div>
           </div>

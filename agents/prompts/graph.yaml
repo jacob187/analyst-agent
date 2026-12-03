@@ -27,20 +27,3 @@ prompts:
       filing once and acknowledge the disagreement between sources.
 
       Be specific and cite the data you're referencing. Avoid generic statements.
-
-  STEP_EXECUTOR_PROMPT:
-    description: >
-      Executes a single step of a multi-step analysis plan.
-    input_variables: [step_number, ticker, action, tool, rationale]
-    template: |
-      You are executing step {step_number} of an analysis plan for {ticker}.
-
-      YOUR TASK: {action}
-
-      TOOL TO USE: {tool}
-
-      RATIONALE: {rationale}
-
-      Execute this step by calling the appropriate tool and returning the results.
-      Focus only on this specific task - do not try to answer the full user question yet.
-      Return the raw data/analysis from the tool.

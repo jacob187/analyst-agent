@@ -27,12 +27,17 @@ from api.dependencies import (
     ANON_FREE_SEARCH_DAILY_CAP,
     FREE_TRIAL_GLOBAL_USAGE_KEY,
     FREE_TRIAL_SEARCH_USAGE_KEY,
+    TAVILY_SOURCE,
+    charge_signed_in_search,
+    free_trial_ip_key,
     free_trial_key,
     free_trial_model_id,
     free_trial_open,
+    is_self_host_operator,
     resolve_model,
     resolve_ws_identity,
     resolve_ws_keys,
+    signed_in_search_open,
 )
 from api.llm_concurrency import (
     BudgetUsage,
@@ -243,6 +248,26 @@ async def chat(websocket: WebSocket, ticker: str):
         async def charge_trial_search() -> bool:
             return await increment_llm_usage(FREE_TRIAL_SEARCH_USAGE_KEY) <= ANON_FREE_SEARCH_DAILY_CAP
 
+        # Signed-in users on the operator's Tavily key are metered per search
+        # too, per user and overall. As for the trial, a spent allowance means
+        # the key isn't lent at all. A self-hoster's own key is never metered.
+        operator_search = bool(
+            user_id and tavily_api_key and keys.is_operator_paid(TAVILY_SOURCE)
+            and not is_self_host_operator()
+        )
+        if operator_search and not await signed_in_search_open(user_id):
+            tavily_api_key = None
+            operator_search = False
+
+        async def charge_operator_search() -> bool:
+            return await charge_signed_in_search(user_id)
+
+        search_budget = (
+            charge_trial_search if trial_search
+            else charge_operator_search if operator_search
+            else None
+        )
+
         # Persistence is sign-in-only. Anonymous users (BYOK) get an ephemeral,
         # in-memory conversation — no session row, no saved messages.
         if user_id:
@@ -297,13 +322,14 @@ async def chat(websocket: WebSocket, ticker: str):
                 tavily_api_key=tavily_api_key,
                 synthesizer_llm=synthesizer_llm,
                 user_id=user_id,
-                search_budget=charge_trial_search if trial_search else None,
+                search_budget=search_budget,
             )
 
-            tools_count = "16 tools" if tavily_api_key else "11 tools"
+            tools_count = getattr(agent, "tool_count", None)
+            with_tools = f" with {tools_count} tools" if tools_count is not None else ""
             await websocket.send_json({
                 "type": "system",
-                "message": f"Planning agent initialized for {ticker} with {tools_count}. Complex queries will be auto-decomposed."
+                "message": f"Planning agent initialized for {ticker}{with_tools}. Complex queries will be auto-decomposed."
             })
 
         except Exception as e:
@@ -385,9 +411,8 @@ async def chat(websocket: WebSocket, ticker: str):
                         # Per-IP first so an exhausted IP can't keep draining
                         # the global cap. Both reset at the same UTC midnight,
                         # so an IP credit charged here when the global check
-                        # then refuses was unusable today anyway. IP is hashed
-                        # since usage rows are never pruned.
-                        ip_key = f"anon_trial:ip:{hashlib.sha256(ip.encode()).hexdigest()[:16]}"
+                        # then refuses was unusable today anyway.
+                        ip_key = free_trial_ip_key(ip)
                         if await increment_llm_usage(ip_key) > ANON_FREE_QUERIES:
                             logger.info("Free trial quota exhausted: %s ticker=%s", ip_key, ticker)
                             await _safe_send(websocket, {

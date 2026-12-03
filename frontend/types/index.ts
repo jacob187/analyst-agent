@@ -25,6 +25,19 @@ export interface EnvKeysResponse {
   operator_models?: string[];
 }
 
+/** `GET /usage`: how much of the operator-paid allowance the caller has left. */
+export interface UsageResponse {
+  signed_in: boolean;
+  units_used: number | null;
+  units_limit: number | null;
+  units_remaining: number | null;
+  /** The operator-wide daily pool is spent, for everyone. */
+  global_exhausted: boolean;
+  approx_questions_remaining: number | null;
+  trial_queries_remaining: number | null;
+  trial_queries_limit: number | null;
+}
+
 // ─── API Keys ──────────────────────────────────────────────────────────────────
 
 export interface ApiKeys {
@@ -117,6 +130,42 @@ export interface Metrics {
   beta: number;
 }
 
+/** `technicals` in GET /company/{ticker}/profile. Each block is `{}` when the
+ *  indicator couldn't be computed (e.g. too little price history). */
+export interface Technicals {
+  rsi?: { current?: number; signal?: string };
+  macd?: {
+    macd_line?: number;
+    signal_line?: number;
+    histogram?: number;
+    signal?: string;
+  };
+  adx?: {
+    adx?: number;
+    plus_di?: number;
+    minus_di?: number;
+    trend_strength?: string;
+    signal?: string;
+  };
+  bollinger_bands?: {
+    upper_band?: number;
+    middle_band?: number;
+    lower_band?: number;
+    position?: string;
+    width?: number;
+  };
+  moving_averages?: Record<string, number>;
+  volatility?: Record<string, unknown>;
+}
+
+/** `regime` in GET /company/{ticker}/profile; `{}` when detection failed. */
+export interface MarketRegime {
+  trend?: string;
+  volatility?: string;
+  phase?: string;
+  recommendations?: string[];
+}
+
 export interface CompanyProfileResponse {
   ticker: string;
   company: CompanyInfo;
@@ -129,9 +178,9 @@ export interface CompanyProfileResponse {
     earnings_low?: number;
     revenue_average?: number;
   } | null;
-  technicals: Record<string, unknown>;
+  technicals: Technicals;
   patterns: Pattern[];
-  regime: Record<string, unknown>;
+  regime: MarketRegime;
 }
 
 // ─── Filings ───────────────────────────────────────────────────────────────────
@@ -258,7 +307,23 @@ export type WsMessageType =
   | "thinking"
   | "token"
   | "response"
+  | "figure_checks"
   | "error";
+
+/** One dollar figure in an answer the server checked against the filing's XBRL
+ *  statements. `start`/`end` are offsets into the answer's markdown source. */
+export interface FigureCheck {
+  text: string;
+  start: number;
+  end: number;
+  status: "verified" | "mismatch";
+  concept: string;
+  label: string;
+  fiscal_period: string;
+  filing_value: number;
+  form: string;
+  accession: string;
+}
 
 export interface WsMessage {
   type: WsMessageType;
@@ -271,6 +336,8 @@ export interface WsMessage {
   total?: number;
   free_trial?: boolean;
   free_trial_queries?: number | null;
+  /** `figure_checks` frames: unvalidated until parseFigureChecks. */
+  checks?: unknown;
 }
 
 // ─── UI State ──────────────────────────────────────────────────────────────────
@@ -282,4 +349,5 @@ export interface StreamingMessage {
   thinking?: string;
   isStreaming?: boolean;
   status?: string;
+  figureChecks?: FigureCheck[];
 }

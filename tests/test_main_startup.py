@@ -36,11 +36,8 @@ from api.main import (
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-@pytest.fixture(autouse=True)
-def _temp_db(tmp_path, monkeypatch):
-    """The lifespan runs init_db(); keep it off the real data/chats.db."""
-    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "startup.db")
-    monkeypatch.setattr(db_module, "_db", None)
+# The lifespan runs init_db(); keep it off the real data/chats.db.
+pytestmark = pytest.mark.usefixtures("temp_db_path")
 
 
 @pytest.fixture

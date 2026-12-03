@@ -205,7 +205,7 @@ class TestChartCacheBounded:
 
         assert isinstance(chart._quotes_cache, TTLCache)
         for i in range(1000):
-            chart._quotes_cache[frozenset([f"T{i}"])] = {}
+            chart._quotes_cache[f"T{i}"] = {}
         assert len(chart._quotes_cache) <= 256
 
 

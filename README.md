@@ -212,6 +212,7 @@ signed out. Keys already fetched keep working through an outage.
 | `/api/company/{ticker}/filings/stream` | SSE | Filing analyses with per-section progress |
 | `/stock/{ticker}/chart` | REST | OHLCV chart data |
 | `/watchlist`, `/watchlist/briefing` | REST | Watchlist CRUD and briefings |
+| `/usage` | REST | Today's remaining budget (signed in) or free-trial queries (anonymous) |
 | `/sessions`, `/models`, `/health` | REST | Sessions, model list, health |
 
 SQLite tables: `sessions`, `messages`, `companies`, `watchlist`, `briefings`, `briefing_tickers`,
@@ -220,6 +221,14 @@ SQLite tables: `sessions`, `messages`, `companies`, `watchlist`, `briefings`, `b
 </details>
 
 ---
+
+## Known limitations & next steps
+
+- **One SQLite connection, one replica.** Every query shares a single aiosqlite connection behind a lock, and usage counters live in that file, so the backend can't scale past one instance. Next: move to Postgres (planned for the paid deploy) and run more than one replica.
+- **Closing the tab doesn't stop the run.** The server stops streaming, but LLM and tool calls already started keep running and are still charged. Next: cancel the agent task when the WebSocket disconnects.
+- **The budget counts calls, not tokens.** Each LLM call costs its model's price relative to the default model, whatever its length, so a long call costs the same as a short one. Next: charge the token counts each call reports.
+- **Figure checks cover chat only, and aren't saved** ([#60](https://github.com/jacob187/analyst-agent/issues/60)). Dollar figures in chat answers are checked against the latest 10-K/10-Q XBRL statements and marked ✓ or ⚠, but the company page's filing highlights aren't checked, a reloaded chat shows no marks, and a line name with an unexpected word in front of it ("strong revenue") is skipped. Next: check highlights when an analysis is served, store checks with each message, and widen the phrase matching.
+- **Web research needs a Tavily key** ([#62](https://github.com/jacob187/analyst-agent/issues/62)). Without the user's own key, or the operator's (capped per day for the trial and for signed-in users), the five research tools are absent and answers have no news or competitor context. Next: put search behind one provider interface and add a cheaper provider alongside Tavily.
 
 ## License
 

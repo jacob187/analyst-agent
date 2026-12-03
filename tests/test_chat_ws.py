@@ -14,6 +14,7 @@ paths, which run before any agent setup.
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import time
 from unittest.mock import MagicMock
@@ -201,21 +202,6 @@ class _FakeAgent:
         return _gen()
 
 
-@pytest.fixture
-def temp_db(tmp_path, monkeypatch):
-    """Point api.db at a throwaway SQLite file with the schema initialised, so a
-    full WS exchange can run and the test can count persisted rows directly."""
-    import api.db as db_module
-    db_path = tmp_path / "chat.db"
-    monkeypatch.setattr(db_module, "DB_PATH", db_path)
-    monkeypatch.setattr(db_module, "_db", None)
-    # asyncio.run owns its loop: get_event_loop() here picks up whatever loop
-    # the previous test left behind, which may be closed.
-    asyncio.run(db_module.init_db())
-    yield db_path
-    asyncio.run(db_module.close_db())
-
-
 def _patch_agent(monkeypatch):
     """Replace LLM + agent construction so no real model is created."""
     monkeypatch.setattr(chat, "create_llm_pair", lambda *a, **k: (MagicMock(), MagicMock()))
@@ -285,6 +271,50 @@ class TestAnonChatNoPersistence:
 
         assert _row_count(temp_db, "sessions") == 1
 
+
+class TestToolCountMessage:
+    """The "Planning agent initialized" message counts the tools the agent
+    really gets, not a hardcoded number."""
+
+    @staticmethod
+    def _announced(client, auth):
+        with client.websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(json.dumps(auth))
+            msg = _drain_until(ws, "system")["message"]
+        return int(re.search(r"with (\d+) tools", msg).group(1))
+
+    def test_count_is_the_real_number_of_tools(self, client, temp_db, monkeypatch):
+        from agents.tools.briefing_tools import create_briefing_tools
+        from agents.tools.market_tools import create_market_tools
+        from agents.tools.research_tools import create_research_tools
+        from agents.tools.sec_tools import create_sec_tools
+        from agents.tools.stock_tools import create_stock_tools
+
+        # Only the LLMs are faked: the real agent is built, so the count is
+        # the one the agent itself reports.
+        monkeypatch.setattr(chat, "create_llm_pair", lambda *a, **k: (MagicMock(), MagicMock()))
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        llm = MagicMock()
+        base = (
+            len(create_sec_tools("AAPL", llm))
+            + len(create_stock_tools("AAPL"))
+            + len(create_market_tools())
+            + len(create_briefing_tools("AAPL"))
+        )
+        research = len(create_research_tools("AAPL", "their-tavily"))
+
+        assert self._announced(client, _BYOK_AUTH) == base
+        assert self._announced(client, {**_BYOK_AUTH, "tavily_api_key": "their-tavily"}) == (
+            base + research
+        )
+
+
+    def test_an_agent_that_reports_no_count_gets_no_number(self, client, temp_db, monkeypatch):
+        _patch_agent(monkeypatch)
+        with client.websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(json.dumps(_BYOK_AUTH))
+            msg = _drain_until(ws, "system")["message"]
+        assert msg.startswith("Planning agent initialized for AAPL.")
 
 # ── Token-derived identity ───────────────────────────────────────────────────
 
@@ -521,7 +551,7 @@ def _trial_query(ws):
 
 def _enable_trial(monkeypatch):
     """Give the operator a key for the free-trial model's provider."""
-    set_operator_key(monkeypatch, get_free_tier_model())
+    set_operator_key(monkeypatch, _free_tier_model())
 
 
 class TestAnonFreeTrial:
@@ -913,7 +943,7 @@ class TestAnonFreeTrial:
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
             ws.send_text(json.dumps({
-                "type": "auth", **byok_auth_field(get_free_tier_model().provider),
+                "type": "auth", **byok_auth_field(_free_tier_model().provider),
             }))
             ok = _drain_until(ws, "auth_success")
             assert ok["free_trial"] is False
@@ -1010,7 +1040,7 @@ class TestAnonFreeTrial:
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
             ws.send_text(json.dumps({
-                "type": "auth", **byok_auth_field(get_free_tier_model().provider),
+                "type": "auth", **byok_auth_field(_free_tier_model().provider),
             }))
             ok = _drain_until(ws, "auth_success")
             assert ok["free_trial"] is False
@@ -1034,12 +1064,127 @@ class TestAnonFreeTrial:
         assert captured["search_budget"] is None
 
 
+# ── Signed-in web search on the operator's Tavily key is metered ────────────
+
+
+class TestSignedInSearchMeter:
+    """A signed-in user whose Tavily key resolves from the operator's env is
+    charged per search: TAVILY_SIGNED_IN_USER_DAILY_CAP each, and
+    TAVILY_SIGNED_IN_DAILY_CAP across everyone."""
+
+    @pytest.fixture(autouse=True)
+    def _operator_keys(self, monkeypatch):
+        _set_operator_keys(monkeypatch)
+        monkeypatch.setenv("TAVILY_API_KEY", "operator-tavily")
+
+    @staticmethod
+    def _connect(client, auth):
+        with client.websocket_connect("/ws/chat/AAPL") as ws:
+            ws.send_text(json.dumps(auth))
+            ok = _drain_until(ws, "auth_success")
+            _drain_until(ws, "system")
+        return ok
+
+    _SIGNED_IN_AUTH = {"type": "auth", "clerk_session_token": "good-token"}
+
+    def test_signed_in_on_operator_tavily_gets_a_meter(self, client, temp_db, clerk_on, monkeypatch):
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        ok = self._connect(client, self._SIGNED_IN_AUTH)
+
+        assert "Web research enabled" in ok["message"]
+        assert captured["tavily_api_key"] == "operator-tavily"
+        assert captured["search_budget"] is not None
+
+    def test_meter_enforces_the_per_user_cap(self, client, temp_db, clerk_on, monkeypatch):
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 2)
+        self._connect(client, self._SIGNED_IN_AUTH)
+
+        budget = captured["search_budget"]
+        assert [asyncio.run(budget()) for _ in range(3)] == [True, True, False]
+        # A search refused by the user's own cap doesn't draw on everyone's.
+        assert llm_usage(dependencies.SIGNED_IN_SEARCH_USAGE_KEY) == 2
+
+    def test_meter_enforces_the_overall_cap(self, client, temp_db, clerk_on, monkeypatch):
+        import api.db as db_module
+
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_DAILY_CAP", 2)
+        # Another signed-in user already spent half of today's searches.
+        asyncio.run(db_module.increment_llm_usage(dependencies.SIGNED_IN_SEARCH_USAGE_KEY))
+        self._connect(client, self._SIGNED_IN_AUTH)
+
+        budget = captured["search_budget"]
+        assert [asyncio.run(budget()) for _ in range(2)] == [True, False]
+
+    def test_no_search_lent_once_the_users_allowance_is_spent(
+        self, client, temp_db, clerk_on, monkeypatch
+    ):
+        import api.db as db_module
+
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 1)
+        asyncio.run(db_module.increment_llm_usage(dependencies.signed_in_search_key(clerk_on)))
+        ok = self._connect(client, self._SIGNED_IN_AUTH)
+
+        assert "Web research disabled" in ok["message"]
+        assert captured["tavily_api_key"] is None
+        assert captured["search_budget"] is None
+
+    def test_no_search_lent_once_everyones_allowance_is_spent(
+        self, client, temp_db, clerk_on, monkeypatch
+    ):
+        import api.db as db_module
+
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_DAILY_CAP", 1)
+        asyncio.run(db_module.increment_llm_usage(dependencies.SIGNED_IN_SEARCH_USAGE_KEY))
+        ok = self._connect(client, self._SIGNED_IN_AUTH)
+
+        assert "Web research disabled" in ok["message"]
+        assert captured["tavily_api_key"] is None
+
+    def test_own_tavily_key_is_not_metered(self, client, temp_db, clerk_on, monkeypatch):
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        self._connect(client, {**self._SIGNED_IN_AUTH, "tavily_api_key": "their-tavily"})
+
+        assert captured["tavily_api_key"] == "their-tavily"
+        assert captured["search_budget"] is None
+
+    def test_self_host_operator_is_not_metered(self, client, temp_db, monkeypatch):
+        # Clerk unconfigured: the env Tavily key is the self-hoster's own, so
+        # it is neither metered nor withheld, even with the caps at zero.
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 0)
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_DAILY_CAP", 0)
+        ok = self._connect(client, {"type": "auth", "user_id": _SIGNED_IN})
+
+        assert "Web research enabled" in ok["message"]
+        assert captured["tavily_api_key"] == "operator-tavily"
+        assert captured["search_budget"] is None
+
+    def test_auth_disabled_is_not_metered(self, client, temp_db, clerk_on, monkeypatch):
+        # Clerk configured but DISABLE_AUTH=true is still the self-host operator.
+        captured = TestAnonFreeTrial._capture_agent_kwargs(monkeypatch)
+        monkeypatch.setenv("DISABLE_AUTH", "true")
+        monkeypatch.setattr(dependencies, "TAVILY_SIGNED_IN_USER_DAILY_CAP", 0)
+        self._connect(client, {"type": "auth", "user_id": _SIGNED_IN})
+
+        assert captured["tavily_api_key"] == "operator-tavily"
+        assert captured["search_budget"] is None
+
+
 # ── Operator key only pays for operator_lendable models ─────────────────────
 
 # The free-trial model is operator_lendable by registry validation; the
 # non-lendable one comes from the `non_lendable` fixture (tests/conftest.py).
-_LENDABLE_MODEL = get_free_tier_model()
-_LENDABLE = _LENDABLE_MODEL.id
+# Resolved per test, so a registry with no free-tier model skips instead of
+# failing collection.
+def _free_tier_model():
+    model = get_free_tier_model()
+    if model is None:
+        pytest.skip("no free-tier model in the registry")
+    return model
 
 
 def _set_operator_keys(monkeypatch):
@@ -1083,10 +1228,10 @@ class TestOperatorKeyAllowlist:
         _patch_agent(monkeypatch)
         _set_operator_keys(monkeypatch)
         priv, _ = rsa_keypair
-        auth = {"type": "auth", "clerk_session_token": _make_token(priv), "model_id": _LENDABLE}
+        auth = {"type": "auth", "clerk_session_token": _make_token(priv), "model_id": _free_tier_model().id}
         ok = _first_frame(client, auth)
         assert ok["type"] == "auth_success"
-        assert ok["model_id"] == _LENDABLE
+        assert ok["model_id"] == _free_tier_model().id
 
     def test_signed_in_byok_key_runs_non_lendable_model(
         self, client, temp_db, clerk_env, rsa_keypair, monkeypatch, non_lendable
@@ -1196,10 +1341,10 @@ _SIGNED_IN = "user_percallbudget"
 class TestPerCallBudget:
     def test_operator_paid_query_charges_each_llm_call(self, client, temp_db, monkeypatch):
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             ws.send_text(json.dumps({"type": "query", "message": "what is 2 + 3?"}))
             assert _drain_until(ws, "response")["message"] == "The total is 5."
@@ -1209,11 +1354,11 @@ class TestPerCallBudget:
 
     def test_history_compression_call_is_charged(self, client, temp_db, monkeypatch):
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(chat, "get_token_threshold", lambda _model_id: 0)
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             ws.send_text(json.dumps({"type": "query", "message": "what is 2 + 3?"}))
             _drain_until(ws, "response")
@@ -1228,13 +1373,13 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
         for _ in range(3):
             asyncio.run(db_module.increment_llm_usage(_SIGNED_IN))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             err = _trial_query(ws)  # first response-or-error frame
             assert err["type"] == "error"
@@ -1247,13 +1392,13 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
         for _ in range(2):
             asyncio.run(db_module.increment_llm_usage(_SIGNED_IN))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             # Admitted at 2 of 3: the first LLM call (the tool call) spends the
             # last unit, the second is refused and the query ends with the
@@ -1273,13 +1418,13 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(chat, "get_token_threshold", lambda _model_id: 0)
         monkeypatch.setattr(llm_concurrency, "LLM_DAILY_BUDGET", 3)
         asyncio.run(db_module.increment_llm_usage(_SIGNED_IN))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             # 1 + 2 answering calls = 3: the summary call is refused, the
             # answer still stands and the connection isn't torn down.
@@ -1295,12 +1440,12 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
         monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 3)
         asyncio.run(db_module.increment_llm_usage(llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY, 3))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             err = _trial_query(ws)
             assert err["type"] == "error"
@@ -1313,15 +1458,15 @@ class TestPerCallBudget:
         from api import llm_concurrency
 
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
-        units = llm_concurrency.call_units(_LENDABLE)
+        set_operator_key(monkeypatch, _free_tier_model())
+        units = llm_concurrency.call_units(_free_tier_model().id)
         monkeypatch.setattr(llm_concurrency, "LLM_GLOBAL_DAILY_BUDGET", 3 * units)
         # The whole (tiny) pool is this user's to spend, so it's the global cap that stops them.
         monkeypatch.setattr(llm_concurrency, "LLM_USER_GLOBAL_SHARE", 1.0)
         asyncio.run(db_module.increment_llm_usage(llm_concurrency.OPERATOR_GLOBAL_USAGE_KEY, 2 * units))
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
-            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}))
+            ws.send_text(json.dumps({"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}))
             _drain_until(ws, "auth_success")
             # The first call spends the last global units; the second is
             # refused with the global message though this user made one call.
@@ -1333,12 +1478,12 @@ class TestPerCallBudget:
 
     def test_byok_query_charges_nothing(self, client, temp_db, monkeypatch):
         _wire_real_graph(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
 
         with client.websocket_connect("/ws/chat/AAPL") as ws:
             ws.send_text(json.dumps({
-                "type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE,
-                **byok_auth_field(_LENDABLE_MODEL.provider, "their-key"),
+                "type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id,
+                **byok_auth_field(_free_tier_model().provider, "their-key"),
             }))
             _drain_until(ws, "auth_success")
             ws.send_text(json.dumps({"type": "query", "message": "what is 2 + 3?"}))
@@ -1385,12 +1530,12 @@ class TestQueryLog:
         self, client, temp_db, monkeypatch, caplog
     ):
         _patch_agent(monkeypatch)
-        set_operator_key(monkeypatch, _LENDABLE_MODEL)
+        set_operator_key(monkeypatch, _free_tier_model())
 
         with caplog.at_level(logging.INFO, logger="api.routes.chat"):
             with client.websocket_connect("/ws/chat/AAPL") as ws:
                 ws.send_text(json.dumps(
-                    {"type": "auth", "user_id": _SIGNED_IN, "model_id": _LENDABLE}
+                    {"type": "auth", "user_id": _SIGNED_IN, "model_id": _free_tier_model().id}
                 ))
                 ok = _drain_until(ws, "auth_success")
                 ws.send_text(json.dumps({"type": "query", "message": "hi"}))
@@ -1398,7 +1543,7 @@ class TestQueryLog:
 
         [record] = _query_logs(caplog)
         message = record.getMessage()
-        assert f"model={_LENDABLE}" in message
+        assert f"model={_free_tier_model().id}" in message
         assert "billing=operator" in message
         assert f"session={ok['session_id']}" in message
         assert _SIGNED_IN not in message

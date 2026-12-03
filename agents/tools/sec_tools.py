@@ -16,6 +16,7 @@ from agents.sec_workflow.analysis_cache import (
     run_analysis,
 )
 from agents.sec_workflow.get_SEC_data import SECDataRetrieval
+from agents.sec_workflow.statement_facts import StatementFact, StatementKind, filing_facts
 from agents.tools.tool_args import DEFAULT_8K_ITEM, EightKItemArgs, NoArgs
 
 
@@ -32,9 +33,7 @@ def _dump_analysis_json(result: Any) -> str:
     ``default=str`` handles non-serializable types (numpy scalars, datetimes)
     that may slip through ``model_dump()``.
     """
-    if isinstance(result, dict):
-        return json.dumps(result, indent=2, default=str)
-    return json.dumps({"value": str(result)}, indent=2)
+    return json.dumps(result, indent=2, default=str)
 
 
 def _is_substantive(text: str) -> bool:
@@ -50,12 +49,11 @@ def _is_substantive(text: str) -> bool:
     return bool(lower) and (len(lower) >= 500 or not any(phrase in lower for phrase in boilerplate_phrases))
 
 
-def _best_form(fetch_fn, try_10q: bool = True) -> tuple[str, Dict[str, Any]]:
+def _best_form(fetch_fn) -> tuple[str, Dict[str, Any]]:
     """``(form, section)``: the 10-Q section when substantive, else the 10-K's."""
-    if try_10q:
-        result = fetch_fn("10-Q")
-        if result.get("found") and _is_substantive(result.get("text", "")):
-            return "10-Q", result
+    result = fetch_fn("10-Q")
+    if result.get("found") and _is_substantive(result.get("text", "")):
+        return "10-Q", result
     return "10-K", fetch_fn("10-K")
 
 
@@ -254,6 +252,56 @@ async def _tool_balance_sheet_summary(ticker: str, llm: BaseChatModel) -> str:
         return await _serve_analysis(ticker, llm, tenk, "balance", load("10-K", "tenk"))
     except Exception as e:
         return f"Failed to analyze balance sheet for {ticker}: {e}"
+
+
+def _format_usd(fact: StatementFact) -> str:
+    """``$416,161,000,000`` (``-$9,200,000,000`` for a negative line); per-share
+    lines (EPS) keep cents."""
+    value = fact.value
+    if "PerShare" in fact.concept:
+        digits = f"{abs(value):,.2f}"
+    elif value == int(value):
+        digits = f"{abs(value):,.0f}"
+    else:
+        digits = f"{abs(value):,.2f}"
+    return f"{'-' if value < 0 else ''}${digits}"
+
+
+def _format_statement(ticker: str, title: str, facts: list[StatementFact]) -> str:
+    """One block per filing (in ``facts`` order: 10-K, then 10-Q): a header
+    naming the form, accession and period labels, then one line per statement
+    line with its value for each period."""
+    filings: dict[tuple[str, str], list[StatementFact]] = {}
+    for fact in facts:
+        filings.setdefault((fact.form, fact.accession), []).append(fact)
+
+    blocks = [
+        f"{title.capitalize()} for {ticker}: exact XBRL figures in USD, signed as each "
+        "filing presents them. Quote these figures with their period."
+    ]
+    for (form, accession), filing in filings.items():
+        periods = {fact.fiscal_period: fact.period_end for fact in filing}
+        header = ", ".join(f"{label} (ended {end})" for label, end in periods.items())
+        lines: dict[str, tuple[str, list[str]]] = {}
+        for fact in filing:
+            _, cells = lines.setdefault(fact.concept, (fact.label, []))
+            cells.append(f"{fact.fiscal_period} {_format_usd(fact)}")
+        body = [f"{label}: {'; '.join(cells)}" for label, cells in lines.values()]
+        blocks.append("\n".join([f"{form} {accession} | {header}", *body]))
+    return "\n\n".join(blocks)
+
+
+async def _tool_statement(ticker: str, kind: StatementKind, title: str) -> str:
+    """Face ``kind`` statement (XBRL) of the latest 10-K and 10-Q."""
+    try:
+        await _fresh_retriever(ticker, "10-K", "10-Q")
+        facts = await asyncio.to_thread(filing_facts, ticker, ("10-K", "10-Q"))
+        facts = [fact for fact in facts if fact.statement == kind]
+        if not facts:
+            return f"No {title} data found in {ticker}'s latest 10-K or 10-Q."
+        return _format_statement(ticker, title, facts)
+    except Exception as e:
+        return f"Failed to retrieve {title} for {ticker}: {e}"
 
 
 async def _tool_business_overview(ticker: str) -> str:
@@ -491,6 +539,30 @@ def create_sec_tools(ticker: str, llm: BaseChatModel) -> list[StructuredTool]:
             args_schema=NoArgs,
         ),
         StructuredTool.from_function(
+            name="get_income_statement",
+            description=(
+                "Get the income statement (revenue, gross profit, operating income, net "
+                "income, EPS) from the latest 10-K and 10-Q, with each line labelled by "
+                "fiscal period. These are the exact XBRL figures: quote them when stating "
+                "revenue, margins, net income, EPS and similar numbers."
+            ),
+            func=None,
+            coroutine=lambda: _tool_statement(ticker, "income", "income statement"),
+            args_schema=NoArgs,
+        ),
+        StructuredTool.from_function(
+            name="get_cash_flow_statement",
+            description=(
+                "Get the cash flow statement (operating cash flow, capex, investing and "
+                "financing flows) from the latest 10-K and 10-Q, with each line labelled "
+                "by fiscal period. These are the exact XBRL figures: quote them when "
+                "stating operating cash flow, capex, free cash flow inputs and similar numbers."
+            ),
+            func=None,
+            coroutine=lambda: _tool_statement(ticker, "cashflow", "cash flow statement"),
+            args_schema=NoArgs,
+        ),
+        StructuredTool.from_function(
             name="get_complete_10k_text",
             description="Get list of available 10-K sections retrieved as raw text.",
             func=None,
@@ -553,9 +625,9 @@ def create_sec_tools(ticker: str, llm: BaseChatModel) -> list[StructuredTool]:
                 "Pass the item number as `item`."
             ),
             func=None,
-            # LangChain validates a bare-string call (the plan worker's
-            # ``ainvoke("")``) but passes the raw string on, so normalise it
-            # through the schema here too: blank means the default item.
+            # LangChain validates a bare-string call (e.g. ``ainvoke("")``)
+            # but passes the raw string on, so normalise it through the
+            # schema here too: blank means the default item.
             coroutine=lambda item=DEFAULT_8K_ITEM: _tool_8k_item(
                 ticker, EightKItemArgs(item=item).item
             ),
