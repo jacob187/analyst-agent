@@ -10,6 +10,7 @@ validates a string against the first field and hands it to the tool
 positionally.
 """
 
+import re
 from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
@@ -18,6 +19,10 @@ DEFAULT_BRIEFING_DAYS = 7
 MIN_DAYS = 1
 MAX_DAYS = 365
 DEFAULT_8K_ITEM = "2.02"
+DEFAULT_SECTION_FORM = "10-K"
+DEFAULT_SECTION_ITEM = "1A"
+# Forms ``get_section_changes`` compares; the tool checks the form / item pair.
+SECTION_FORMS = ("10-K", "10-Q")
 
 # Names a model may use for the free-text input of a search-style tool.
 _QUERY_ALIASES = ("topic", "q", "search_query", "question", "input")
@@ -100,3 +105,37 @@ class EightKItemArgs(ToolArgs):
         # blank one, or a bare ``ainvoke("")`` (mapped onto ``item``) names no
         # item, so use the default rather than looking up item ''.
         return item.strip() or DEFAULT_8K_ITEM
+
+
+def _section_form(value: Any) -> str:
+    """'10-K' / '10-Q' from a loose spelling ('10k', '10 q'); blank means the
+    default. Any other value is kept so the tool can name the valid forms."""
+    form = _lenient_str(value).strip().upper()
+    compact = re.sub(r"[\s_-]", "", form)
+    if compact in ("10K", "10Q"):
+        return f"10-{compact[-1]}"
+    return form or DEFAULT_SECTION_FORM
+
+
+def _section_item(value: Any) -> str:
+    """'1A' from '1a', 'Item 1A' or 1A; blank means the default."""
+    item = re.sub(r"^ITEM\s*", "", _lenient_str(value).strip().upper())
+    return item or DEFAULT_SECTION_ITEM
+
+
+class SecSectionArgs(ToolArgs):
+    """A filing form and one of its section items. Any value is accepted; the
+    tool reports a form / item pair it can't compare."""
+
+    form: Annotated[str, BeforeValidator(_section_form)] = Field(
+        default=DEFAULT_SECTION_FORM,
+        description="Filing form: '10-K' (annual) or '10-Q' (quarterly).",
+        json_schema_extra={"enum": list(SECTION_FORMS)},
+    )
+    item: Annotated[str, BeforeValidator(_section_item)] = Field(
+        default=DEFAULT_SECTION_ITEM,
+        description=(
+            "Section item. 10-K: '1A' (Risk Factors) or '7' (MD&A). "
+            "10-Q: '1A' (Risk Factors) or '2' (MD&A)."
+        ),
+    )

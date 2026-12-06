@@ -13,6 +13,7 @@ prompts:
       - get_balance_sheet_summary: Financial health, key metrics, red flags
       - get_income_statement: Exact XBRL income statement (revenue, gross profit, operating income, net income, EPS) by fiscal period from the latest 10-K and 10-Q — use for any reported revenue, margin or earnings figure
       - get_cash_flow_statement: Exact XBRL cash flow statement (operating cash flow, capex, investing/financing flows) by fiscal period from the latest 10-K and 10-Q — use for any reported cash flow figure
+      - get_section_changes: What changed in Risk Factors or MD&A since the previous filing of the same form — passages added, removed and modified, with both filings' dates. Args: form ('10-K' or '10-Q') and item (10-K '1A' risk factors / '7' MD&A; 10-Q '1A' / '2'). Use for any "what changed / what's new since the last 10-K or 10-Q" question
       - get_all_summaries: Comprehensive overview across risks, MD&A, and financials
       - get_raw_risk_factors: Raw risk factors text (most recent filing)
       - get_raw_management_discussion: Raw MD&A text (most recent filing)

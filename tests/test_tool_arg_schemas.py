@@ -70,6 +70,13 @@ _EXPECTED_DESCRIPTIONS = {
         'them when stating operating cash flow, capex, free cash flow inputs '
         'and similar numbers.'
     ),
+    'get_section_changes': (
+        'Get what changed in a section of the latest 10-K or 10-Q since the '
+        'previous filing of that form: the passages added, removed and '
+        "modified, with both filings' dates and accession numbers. Pass `form` "
+        "('10-K' or '10-Q') and `item`: for a 10-K '1A' (Risk Factors) or '7' "
+        "(MD&A); for a 10-Q '1A' (Risk Factors) or '2' (MD&A)."
+    ),
     'get_complete_10k_text': (
         'Get list of available 10-K sections retrieved as raw text.'
     ),

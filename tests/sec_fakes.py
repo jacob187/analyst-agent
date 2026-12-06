@@ -599,7 +599,12 @@ class _Filings:
         return len(self._filings)
 
     def latest(self, n: int = 1):
-        return self._filings[0] if self._filings else None
+        # edgartools: a stable sort by filing date, newest first.
+        return max(self._filings, key=lambda f: f.filing_date, default=None)
+
+    def __getitem__(self, i: int) -> FakeFiling:
+        """edgartools ``EntityFilings[i]``: newest first, IndexError past the end."""
+        return self._filings[i]
 
 
 @dataclass
@@ -671,14 +676,19 @@ class _FakeCompany:
             filings = self.get_filings(form, trigger_full_load=True)
         return filings.latest(n)
 
-    def get_filings(self, form: str, trigger_full_load: bool = True, **_kwargs):
+    def get_filings(self, form: str, trigger_full_load: bool = True, amendments: bool = True, **_kwargs):
         self._edgar.requests += 1
         if self._edgar.latency:
             time.sleep(self._edgar.latency)
         if trigger_full_load and not self._loaded_all_filings:
             self._edgar.page_downloads += self._edgar.older_pages
             self._loaded_all_filings = True
-        filings = self._edgar.filings.get(form, [])
+        # edgartools ``filter_by_form``: ``form`` plus ``form/A`` with
+        # amendments, else the form with any "/A" stripped.
+        forms = [form, f"{form}/A"] if amendments else [form.replace("/A", "")]
+        filings = [f for name in forms for f in self._edgar.filings.get(name, [])]
+        if sum(name in self._edgar.filings for name in forms) > 1:
+            filings.sort(key=lambda f: f.filing_date, reverse=True)
         if not self._loaded_all_filings:
             filings = self._edgar.recent(filings)
         return _Filings(filings)
