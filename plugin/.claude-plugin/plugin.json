@@ -1,0 +1,16 @@
+{
+  "name": "analyst-agent",
+  "displayName": "Analyst Agent",
+  "version": "0.2.0",
+  "description": "SEC filing sections, XBRL statements, figure checks, filing changes, 8-K items and technicals for any public company, served by the analyst-mcp MCP server. Needs no LLM key.",
+  "author": {
+    "name": "Jacob Cohen",
+    "url": "https://github.com/jacob187"
+  },
+  "homepage": "https://github.com/jacob187/analyst-agent#use-from-claude-code--codex--any-mcp-client",
+  "repository": "https://github.com/jacob187/analyst-agent",
+  "license": "MIT",
+  "keywords": ["sec", "edgar", "10-k", "10-q", "8-k", "xbrl", "finance", "mcp"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

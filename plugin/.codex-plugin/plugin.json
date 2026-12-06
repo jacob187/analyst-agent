@@ -1,0 +1,29 @@
+{
+  "name": "analyst-agent",
+  "version": "0.2.0",
+  "description": "SEC filing sections, XBRL statements, figure checks, filing changes, 8-K items and technicals for any public company, served by the analyst-mcp MCP server. Needs no LLM key.",
+  "author": {
+    "name": "Jacob Cohen",
+    "url": "https://github.com/jacob187"
+  },
+  "homepage": "https://github.com/jacob187/analyst-agent#use-from-claude-code--codex--any-mcp-client",
+  "repository": "https://github.com/jacob187/analyst-agent",
+  "license": "MIT",
+  "keywords": ["sec", "edgar", "10-k", "10-q", "8-k", "xbrl", "finance", "mcp"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Analyst Agent",
+    "shortDescription": "SEC filings and technicals",
+    "longDescription": "Reads 10-K, 10-Q and 8-K filings from SEC EDGAR: filing sections, XBRL income, balance-sheet and cash-flow statements, what changed in risk factors or MD&A since the last filing, and 8-K items. Checks dollar figures against the XBRL statements and adds price technicals from Yahoo Finance. Runs locally through uvx and needs no LLM key. Set SEC_HEADER to 'Your Name you@example.com' (SEC's required identity) before starting. Not financial advice.",
+    "developerName": "Jacob Cohen",
+    "category": "Productivity",
+    "capabilities": ["Read"],
+    "websiteURL": "https://github.com/jacob187/analyst-agent",
+    "defaultPrompt": [
+      "Review the risk factors in AAPL's latest 10-K.",
+      "What changed in MSFT's MD&A since the last 10-Q?",
+      "Check the revenue figures in this summary against NVDA's filings."
+    ]
+  }
+}

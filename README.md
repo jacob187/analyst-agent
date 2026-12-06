@@ -222,6 +222,91 @@ SQLite tables: `sessions`, `messages`, `companies`, `watchlist`, `briefings`, `b
 
 ---
 
+## Use from Claude Code / Codex / any MCP client
+
+The SEC, figure-check and technicals tools also run as an MCP server, `analyst-mcp`, with no web
+app and no LLM key: your own agent does the reasoning. The `analyst-agent` plugin in
+[`plugin/`](plugin) bundles that server with skills for filing reviews, 8-K earnings, filing
+changes, figure checks, technical reads and company briefings.
+
+The server needs **`SEC_HEADER`** (SEC EDGAR's required identity, `Your Name you@example.com`) in
+the environment that starts your client. The plugin passes it through and never stores it.
+It also needs [uv](https://docs.astral.sh/uv/), because the server starts with
+`uvx --from git+https://github.com/jacob187/analyst-agent@v0.2.0 analyst-mcp`.
+
+```bash
+export SEC_HEADER="Your Name you@example.com"
+```
+
+A client started from the dock or a launcher (the Claude desktop app, the Codex app) doesn't see
+variables exported in your shell. Start it from the shell where `SEC_HEADER` is exported, or
+register the server with `SEC_HEADER` set in its own config: the stdio config below, or the
+`claude mcp add --env` command under "Run the server from a local checkout".
+
+The plugin installs the server from the release tag `v0.2.0`, the same version as the plugin, so
+the skills and the server code come from one release. uvx doesn't read `uv.lock`: it resolves the
+server's dependencies at install time within the ranges in `pyproject.toml`. On first start, uvx clones and builds the package and its dependencies
+before the server answers, which can take longer than a client's MCP startup timeout. Warm the
+cache once beforehand; the server reads end of input from `/dev/null` and exits:
+
+```bash
+uvx --from git+https://github.com/jacob187/analyst-agent@v0.2.0 analyst-mcp < /dev/null
+```
+
+**Claude Code** (marketplace: [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json))
+
+```bash
+claude plugin marketplace add jacob187/analyst-agent
+claude plugin install analyst-agent@analyst-agent
+```
+
+**Codex** (marketplace: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json))
+
+```bash
+codex plugin marketplace add jacob187/analyst-agent
+```
+
+Then install **Analyst Agent** from the plugin browser. Inside a checkout of this repo, Codex finds
+the repo marketplace without the `add` step.
+
+**Any MCP client** (stdio): add this to the client's MCP server config.
+
+```json
+{
+  "mcpServers": {
+    "analyst-agent": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/jacob187/analyst-agent@v0.2.0", "analyst-mcp"],
+      "env": { "SEC_HEADER": "Your Name you@example.com" }
+    }
+  }
+}
+```
+
+Optional: `DB_PATH` points the `get_cached_analysis` tool at the SQLite file of a local
+analyst-agent install, so it can return filing analyses the web app has already run.
+
+<details>
+<summary><b>Run the server from a local checkout</b></summary>
+
+The plugin always installs the server from GitHub. To run your own checkout instead (local
+changes, another branch, offline), register the server from the checkout path and use it in place
+of the plugin's server:
+
+```bash
+claude mcp add analyst-agent --env SEC_HEADER="$SEC_HEADER" -- uvx --from /path/to/analyst-agent analyst-mcp
+codex mcp add analyst-agent --env SEC_HEADER="$SEC_HEADER" -- uvx --from /path/to/analyst-agent analyst-mcp
+```
+
+`--env` stores the value in the client's config, so this works for clients started from a launcher
+too. uvx caches the build and keeps serving it after you edit the checkout, even with `--refresh`;
+add `--no-cache` after `uvx` to rebuild. From inside the checkout, `uv run analyst-mcp` starts the
+same server from the current code for any client that takes a command.
+
+</details>
+
+---
+
 ## Known limitations & next steps
 
 - **One SQLite connection, one replica.** Every query shares a single aiosqlite connection behind a lock, and usage counters live in that file, so the backend can't scale past one instance. Next: move to Postgres (planned for the paid deploy) and run more than one replica.
