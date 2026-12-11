@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "analyst-agent": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/jacob187/analyst-agent@v0.2.0", "analyst-mcp"],
+      "env_vars": ["SEC_HEADER", "DB_PATH"]
+    }
+  }
+}

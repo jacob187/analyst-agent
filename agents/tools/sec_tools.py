@@ -16,8 +16,16 @@ from agents.sec_workflow.analysis_cache import (
     run_analysis,
 )
 from agents.sec_workflow.get_SEC_data import SECDataRetrieval
+from agents.sec_workflow.section_changes import SECTION_CHANGE_ITEMS, filing_changes, format_changes
 from agents.sec_workflow.statement_facts import StatementFact, StatementKind, filing_facts
-from agents.tools.tool_args import DEFAULT_8K_ITEM, EightKItemArgs, NoArgs
+from agents.tools.tool_args import (
+    DEFAULT_8K_ITEM,
+    DEFAULT_SECTION_FORM,
+    DEFAULT_SECTION_ITEM,
+    EightKItemArgs,
+    NoArgs,
+    SecSectionArgs,
+)
 
 
 def _dump_analysis_json(result: Any) -> str:
@@ -304,6 +312,23 @@ async def _tool_statement(ticker: str, kind: StatementKind, title: str) -> str:
         return f"Failed to retrieve {title} for {ticker}: {e}"
 
 
+async def _tool_section_changes(ticker: str, args: SecSectionArgs) -> str:
+    """Passages added, removed and modified in ``args.item`` of the latest
+    ``args.form`` since the previous filing of that form. No LLM call."""
+    form, item = args.form, args.item
+    if item not in SECTION_CHANGE_ITEMS.get(form, ()):
+        valid = "; ".join(
+            f"{f} item {' or '.join(items)}" for f, items in SECTION_CHANGE_ITEMS.items()
+        )
+        return f"Cannot compare {form} Item {item}. Valid choices: {valid}."
+    try:
+        await _fresh_refs(ticker, (form,))
+        result = await asyncio.to_thread(filing_changes, ticker, form, item)
+        return format_changes(result)
+    except Exception as e:
+        return f"Failed to compare {form} Item {item} for {ticker}: {e}"
+
+
 async def _tool_business_overview(ticker: str) -> str:
     """Return raw Business Overview text (10-K Item 1)."""
     try:
@@ -561,6 +586,23 @@ def create_sec_tools(ticker: str, llm: BaseChatModel) -> list[StructuredTool]:
             func=None,
             coroutine=lambda: _tool_statement(ticker, "cashflow", "cash flow statement"),
             args_schema=NoArgs,
+        ),
+        StructuredTool.from_function(
+            name="get_section_changes",
+            description=(
+                "Get what changed in a section of the latest 10-K or 10-Q since the previous "
+                "filing of that form: the passages added, removed and modified, with both "
+                "filings' dates and accession numbers. Pass `form` ('10-K' or '10-Q') and "
+                "`item`: for a 10-K '1A' (Risk Factors) or '7' (MD&A); for a 10-Q '1A' "
+                "(Risk Factors) or '2' (MD&A)."
+            ),
+            func=None,
+            # A bare-string call passes the raw string on (see get_8k_item),
+            # so normalise through the schema here too.
+            coroutine=lambda form=DEFAULT_SECTION_FORM, item=DEFAULT_SECTION_ITEM: (
+                _tool_section_changes(ticker, SecSectionArgs(form=form, item=item))
+            ),
+            args_schema=SecSectionArgs,
         ),
         StructuredTool.from_function(
             name="get_complete_10k_text",

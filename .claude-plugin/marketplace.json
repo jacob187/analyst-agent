@@ -1,0 +1,15 @@
+{
+  "name": "analyst-agent",
+  "description": "The analyst-agent plugin: SEC filing, figure-check and technicals tools over MCP, plus skills that use them.",
+  "owner": {
+    "name": "Jacob Cohen",
+    "url": "https://github.com/jacob187"
+  },
+  "plugins": [
+    {
+      "name": "analyst-agent",
+      "source": "./plugin",
+      "description": "SEC filing sections, XBRL statements, figure checks, filing changes, 8-K items and technicals for any public company. Needs SEC_HEADER and no LLM key."
+    }
+  ]
+}

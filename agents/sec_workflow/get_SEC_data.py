@@ -230,6 +230,22 @@ def _latest_recent(company, form: str):
     return company.get_filings(form=form, trigger_full_load=False).latest(1)
 
 
+def _previous(company, form: str, latest: FilingMetadata):
+    """The newest original ``form`` filing (no ``/A`` amendment) other than
+    ``latest`` and filed no later than it, ties broken by the higher
+    accession; None if there is none. Reads the recent page, loading the
+    older pages only when the recent page has no such filing."""
+    for full_load in (False, True):
+        filings = company.get_filings(form=form, amendments=False, trigger_full_load=full_load)
+        earlier = [
+            f for f in (filings[i] for i in range(len(filings)))
+            if f.accession_number != latest.accession and str(f.filing_date) <= latest.filing_date
+        ]
+        if earlier:
+            return max(earlier, key=lambda f: (str(f.filing_date), f.accession_number))
+    return None
+
+
 class EightKReport:
     """One loaded 8-K (``SECDataRetrieval.latest_8k``) with the retriever's
     8-K getters, all reading this filing and citing its metadata."""
@@ -275,6 +291,13 @@ class SECDataRetrieval:
         self._twentyf_metadata = None
         # Forms a full-history lookup found no filing of (see refresh).
         self._absent_forms: set[str] = set()
+        # Form → (latest accession, newest original filing, original before
+        # it) for the section-change pair, under the form lock (see
+        # ``_originals``).
+        self._original_filings: Dict[str, tuple[str, Any, Any]] = {}
+        # Form → accession → (report object, FilingMetadata) of an original
+        # in that pair other than the latest filing.
+        self._original_reports: Dict[str, Dict[str, tuple[Any, FilingMetadata]]] = {}
 
     # Lazy getters for filings (EntityFiling objects). Each form's load runs
     # under its form lock so concurrent first calls fetch and build once.
@@ -640,6 +663,101 @@ class SECDataRetrieval:
         except Exception as e:
             logger.warning("[%s] 20-F Item %s extraction failed: %s", self.ticker, item, e)
             return {"text": f"Error extracting {item} from 20-F: {e}", "metadata": {}, "found": False}
+
+    # ── Section-change pair: the newest original filing and the one before ──
+    #
+    # A 10-K/A or 10-Q/A (often Part III only) can be the latest filing of its
+    # form; what changed in a section compares originals only. These getters
+    # serve that comparison; ``get_section`` keeps reading the latest filing.
+
+    def _originals(self, form: str):
+        """``(newest, before)``: the newest original (non-amendment) ``form``
+        filing and the original filed before it (``_previous`` ordering), each
+        None if there is none. The newest is the latest filing unless that is
+        an amendment. Looked up once per latest accession, so a refresh that
+        keeps the latest filing doesn't re-read older submission pages. Call
+        under the form lock."""
+        slot = _FORM_SLOTS[form]
+        latest_filing = getattr(self, f"get_{slot}_filing")()  # loads the latest + its metadata
+        latest = getattr(self, f"_{slot}_metadata")
+        held = self._original_filings.get(form)
+        if held is None or held[0] != latest.accession:
+            newest = latest_filing if latest.form == form else _previous(self.company, form, latest)
+            before = None
+            if newest is not None:
+                before = _previous(self.company, form, FilingMetadata.from_filing(newest))
+            held = self._original_filings[form] = (latest.accession, newest, before)
+            kept = {f.accession_number for f in (newest, before) if f is not None}
+            reports = self._original_reports.setdefault(form, {})
+            for accession in [a for a in reports if a not in kept]:
+                del reports[accession]
+        return held[1], held[2]
+
+    def _original_report(self, form: str, previous: bool):
+        """``(report object, FilingMetadata)`` of the newest original ``form``
+        filing, or with ``previous`` the original before it; ``(None, None)``
+        if there is none. The latest filing's report is the one
+        ``get_section`` reads; another's is built once while it stays in the
+        pair, so its sections share one build and parse."""
+        slot = _FORM_SLOTS[form]
+        with _form_lock(self, slot):
+            filing = self._originals(form)[1 if previous else 0]
+            if filing is None:
+                return None, None
+            if filing.accession_number == getattr(self, f"_{slot}_metadata").accession:
+                return _load_report(self, form)
+            reports = self._original_reports[form]
+            if filing.accession_number not in reports:
+                reports[filing.accession_number] = (filing.obj(), FilingMetadata.from_filing(filing))
+            return reports[filing.accession_number]
+
+    def _original_section(self, form: str, item: str, previous: bool) -> Dict[str, Any]:
+        which = "previous" if previous else "newest original"
+        try:
+            key = {"10-K": _TENK_ITEM_KEYS, "10-Q": _TENQ_ITEM_KEYS}.get(form, {}).get(item)
+            if key is None:
+                return {"text": f"Item '{item}' not supported for {form}", "metadata": {}, "found": False}
+            report, metadata = self._original_report(form, previous)
+            if report is None:
+                missing = f"before the latest original {form} " if previous else ""
+                return {
+                    "text": f"No original {form} filing {missing}for {self.ticker}",
+                    "metadata": {},
+                    "found": False,
+                }
+
+            def extract() -> Dict[str, Any]:
+                text = report[key]
+                found = text is not None and bool(str(text).strip())
+                return {
+                    "text": str(text) if found else f"Section {key} not found in {form} filing",
+                    "metadata": metadata.to_dict(),
+                    "found": found,
+                }
+
+            # Same memo key as ``get_section``: the latest filing's sections
+            # are extracted once for both.
+            return _memoized_extract(self, form, report, metadata, ("section", item), extract)
+        except Exception as e:
+            logger.warning("[%s] %s %s Item %s extraction failed: %s", self.ticker, which, form, item, e)
+            return {"text": f"Error extracting {item} from {which} {form}: {e}", "metadata": {}, "found": False}
+
+    def get_original_section(self, form: Literal["10-K", "10-Q"], item: str) -> Dict[str, Any]:
+        """``get_section`` for the newest original (non-amendment) ``form``
+        filing: the latest one unless that is a ``/A`` amendment, then the
+        newest original filed before it. ``{"text", "metadata", "found"}``,
+        memoized under that filing's accession. Not found (with the reason in
+        ``text``) when the company has only amendments of ``form`` or the
+        filing lacks the section."""
+        return self._original_section(form, item, previous=False)
+
+    def get_previous_section(self, form: Literal["10-K", "10-Q"], item: str) -> Dict[str, Any]:
+        """``get_section`` for the original ``form`` filing before the newest
+        original (see ``get_original_section``): ``{"text", "metadata",
+        "found"}``, memoized under that filing's accession. Not found (with
+        the reason in ``text``) when the company has no earlier original
+        ``form`` or that filing lacks the section."""
+        return self._original_section(form, item, previous=True)
 
     def get_mda_raw(self, form: Literal["10-K", "10-Q", "20-F"] = "10-K") -> Dict[str, Any]:
         """MD&A: Item 7 from 10-K/20-F, Item 2 from 10-Q."""
